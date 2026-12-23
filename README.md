@@ -126,3 +126,9 @@ A normal Service balances at L4, and a gRPC client holds one long-lived HTTP/2
 connection — so it would pin to a single pod and leave the rest idle.
 `clusterIP: None` publishes every pod address and the client balances across them
 (D23).
+
+## Releases
+
+The first release, `v0.1.0`, is cut by the release App from the first merge
+that carries a readable Changelog (yaadgaar 1105). Every later version is derived
+from the Changelog of each merge.
