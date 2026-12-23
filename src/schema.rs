@@ -11,7 +11,12 @@
 use yadgar_store::migrate::{Migration, MigrationError, MigrationSet};
 
 pub fn migrations() -> Result<MigrationSet, MigrationError> {
-    MigrationSet::new(vec![create_tag(), tag_write_claim(), seed_reserved_tags()])
+    MigrationSet::new(vec![
+        create_tag(),
+        tag_write_claim(),
+        seed_reserved_tags(),
+        exact_tag_ids(),
+    ])
 }
 
 /// The vocabulary (D51): one row per name.
@@ -147,6 +152,33 @@ fn seed_reserved_tags() -> Migration {
                    'yadgar:user:01938a6e-2c00-7000-8000-000000000001',
                    'yadgar:user:01938a6e-2c00-7000-8000-000000000001',
                    'ledger-', 1, TRUE, TRUE)"
+            .into(),
+    }
+}
+
+/// `id` and `canonical_urn` compare byte for byte.
+///
+/// Migration 1 left both on the server's default collation,
+/// `utf8mb4_uca1400_ai_ci`, which folds case and accents and ignores trailing
+/// spaces. A case-variant or trailing-space id then matched a stored row: a
+/// curation call could act on it, and `BatchGetTags` answered it as known.
+///
+/// **`utf8mb4_nopad_bin`, NOT `utf8mb4_bin`.** MariaDB's `utf8mb4_bin` is a
+/// PAD SPACE collation, so `'x '` still equals `'x'` under it. The NO PAD
+/// binary collation compares the bytes and nothing else.
+///
+/// Every stored id is a `yadgar:tag:<uuid>` minted in lower case (UUIDv7 by
+/// `ResolveTags`, the seed's UUIDv5 literals), so no stored value changes and
+/// the primary key stays unique.
+fn exact_tag_ids() -> Migration {
+    Migration {
+        version: 4,
+        name: "exact_tag_ids".into(),
+        sql: "ALTER TABLE tag
+                  MODIFY id            VARCHAR(96) CHARACTER SET utf8mb4
+                                       COLLATE utf8mb4_nopad_bin NOT NULL,
+                  MODIFY canonical_urn VARCHAR(96) CHARACTER SET utf8mb4
+                                       COLLATE utf8mb4_nopad_bin NULL DEFAULT NULL"
             .into(),
     }
 }

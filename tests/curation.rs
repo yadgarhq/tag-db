@@ -486,3 +486,83 @@ async fn concurrent_curation_at_one_version_moves_it_once() {
     assert_eq!(won, 1, "exactly one compare-and-set wins");
     assert_eq!(w.row("new-thing").await.version, 2);
 }
+
+/// `id` and `canonical_urn` compare byte for byte (migration 4): a
+/// case-variant or trailing-space id is an id no row has.
+fn variants(id: &str) -> [String; 2] {
+    // Only the uuid varies: an id outside the `yadgar:tag:` prefix is a
+    // different refusal on BatchGetTags (`INVALID_ARGUMENT`).
+    let uuid = id.strip_prefix("yadgar:tag:").expect("a tag URN");
+    let upper = format!("yadgar:tag:{}", uuid.to_uppercase());
+    assert_ne!(upper, id, "the id must carry a letter to vary");
+    [upper, format!("{id} ")]
+}
+
+#[tokio::test]
+async fn a_case_or_trailing_space_variant_of_an_id_is_unknown_tag() {
+    let w = World::fresh("tag_db_cur_id_variant").await;
+    let id = proposed(&w, "new-thing").await;
+    let decision = w.id_of("decision").await;
+    let before = w.snapshot().await;
+
+    for variant in variants(&id) {
+        let promote = w.promote(&variant, 1, fresh_key()).await.expect_err("p");
+        let retire = w.retire(&variant, 1, fresh_key()).await.expect_err("r");
+        let alias = w
+            .alias(&variant, &decision, 1, fresh_key())
+            .await
+            .expect_err("a");
+        for err in [&promote, &retire, &alias] {
+            assert_token(err, Code::NotFound, "UNKNOWN_TAG");
+        }
+    }
+    assert_eq!(w.snapshot().await, before);
+}
+
+#[tokio::test]
+async fn an_alias_target_named_by_a_variant_is_unknown_and_never_bound() {
+    let w = World::fresh("tag_db_cur_target_variant").await;
+    let x = proposed(&w, "x").await;
+    let decision = w.id_of("decision").await;
+    let before = w.snapshot().await;
+
+    for variant in variants(&decision).into_iter().chain(variants(&x)) {
+        let err = w
+            .alias(&x, &variant, 1, fresh_key())
+            .await
+            .expect_err("variant");
+        assert_token(&err, Code::NotFound, "UNKNOWN_TAG");
+    }
+    assert_eq!(
+        w.snapshot().await,
+        before,
+        "alias to self by a variant is refused"
+    );
+
+    w.alias(&x, &decision, 1, fresh_key()).await.expect("alias");
+    let stored: Option<String> = sqlx::query_scalar("SELECT canonical_urn FROM tag WHERE id = ?")
+        .bind(&x)
+        .fetch_one(&w.pool)
+        .await
+        .expect("read");
+    assert_eq!(stored.as_deref(), Some(decision.as_str()));
+}
+
+#[tokio::test]
+async fn batch_get_lists_a_variant_id_as_unknown() {
+    let w = World::fresh("tag_db_cur_batch_variant").await;
+    let id = proposed(&w, "new-thing").await;
+
+    for variant in variants(&id) {
+        let got =
+            w.db.batch_get_tags(Request::new(BatchGetTagsRequest {
+                scope: scope(),
+                ids: vec![variant.clone()],
+            }))
+            .await
+            .expect("batch get")
+            .into_inner();
+        assert!(got.tags.is_empty(), "{variant:?}: {:?}", got.tags);
+        assert_eq!(got.unknown_ids, [variant]);
+    }
+}

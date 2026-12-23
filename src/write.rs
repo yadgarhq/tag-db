@@ -217,6 +217,8 @@ impl TagDb {
 
 /// A row as locked, with what the checks read.
 struct Locked {
+    /// The id as stored: what every statement after the lock binds.
+    id: String,
     status: i8,
     version: u64,
     is_reserved: bool,
@@ -258,65 +260,18 @@ async fn once(held: &mut Held, call: &Curate, claim: &Claim<'_>) -> Result<Meta,
         )),
         None => None,
     };
+    // From here on every statement binds the id AS STORED, never the
+    // request's spelling (migration 4 makes the two equal; this keeps them so).
+    let id = source.id.clone();
     if source.version != call.expect_version {
         return Err(Status::failed_precondition(format!(
             "{VERSION_MISMATCH}: tag {:?} is at version {}, not expect_version {}",
-            call.id, source.version, call.expect_version
+            id, source.version, call.expect_version
         ))
         .into());
     }
 
-    let next = match (&call.op, target) {
-        (Op::Promote, _) if source.status == CANONICAL => None,
-        (Op::Promote, _) => Some((CANONICAL, None)),
-        (Op::Alias { .. }, Some((t, target))) => {
-            if source.status == ALIAS {
-                return Err(refused(
-                    &call.id,
-                    "is an ALIAS; AliasTag moves a PROPOSED, CANONICAL or RETIRED tag",
-                ));
-            }
-            if source.is_reserved {
-                return Err(refused(&call.id, "is reserved and cannot be aliased"));
-            }
-            if aliased(&mut tx, &call.id).await? {
-                return Err(refused(
-                    &call.id,
-                    "cannot be aliased: an alias points at it",
-                ));
-            }
-            if target.status != CANONICAL {
-                return Err(refused(
-                    t,
-                    "is not CANONICAL, so it cannot be an alias target",
-                ));
-            }
-            Some((ALIAS, Some(t)))
-        }
-        (Op::Retire, _) => {
-            if source.status != PROPOSED && source.status != CANONICAL {
-                return Err(refused(
-                    &call.id,
-                    "is an ALIAS or RETIRED; RetireTag moves a PROPOSED or CANONICAL tag",
-                ));
-            }
-            if source.is_reserved {
-                return Err(refused(&call.id, "is reserved and cannot be retired"));
-            }
-            if aliased(&mut tx, &call.id).await? {
-                return Err(refused(
-                    &call.id,
-                    "cannot be retired: an alias points at it",
-                ));
-            }
-            Some((RETIRED, None))
-        }
-        (Op::Alias { .. }, None) => {
-            // `lock` answered every id it was given or `unknown` refused it.
-            tracing::error!(id = %call.id, "tag-db lost an AliasTag target it had locked");
-            return Err(Status::internal("storage error").into());
-        }
-    };
+    let next = transition(&mut tx, call, &id, &source, target).await?;
 
     if let Some((status, canonical_urn)) = next {
         sqlx::query(
@@ -327,7 +282,7 @@ async fn once(held: &mut Held, call: &Curate, claim: &Claim<'_>) -> Result<Meta,
         .bind(status)
         .bind(canonical_urn)
         .bind(&call.scope.user_id)
-        .bind(&call.id)
+        .bind(&id)
         .execute(&mut *tx)
         .await?;
     }
@@ -335,13 +290,77 @@ async fn once(held: &mut Held, call: &Curate, claim: &Claim<'_>) -> Result<Meta,
     let row = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT {COLUMNS} FROM tag WHERE id = ?"
     )))
-    .bind(&call.id)
+    .bind(&id)
     .fetch_one(&mut *tx)
     .await?;
     let meta = row_to_tag(&row)?.meta.unwrap_or_default();
     idem::record(&mut tx, &table, claim, &meta.encode_to_vec()).await?;
     tx.commit().await?;
     Ok(meta)
+}
+
+/// The row `id` moves to, or `None` when PromoteTag finds it CANONICAL
+/// already. Every refusal here is `FAILED_PRECONDITION` with no token, or
+/// `INVALID_ARGUMENT` for an alias to itself.
+async fn transition(
+    tx: &mut Transaction<'_, MySql>,
+    call: &Curate,
+    id: &str,
+    source: &Locked,
+    target: Option<(&str, Locked)>,
+) -> Result<Option<(i8, Option<String>)>, Fail> {
+    Ok(match (&call.op, target) {
+        (Op::Promote, _) if source.status == CANONICAL => None,
+        (Op::Promote, _) => Some((CANONICAL, None::<String>)),
+        (Op::Alias { .. }, Some((_, target))) => {
+            if target.id == id {
+                return Err(Status::invalid_argument(format!(
+                    "AliasTag's canonical_urn names its own tag ({id:?}): a tag cannot be an \
+                     alias of itself"
+                ))
+                .into());
+            }
+            if source.status == ALIAS {
+                return Err(refused(
+                    id,
+                    "is an ALIAS; AliasTag moves a PROPOSED, CANONICAL or RETIRED tag",
+                ));
+            }
+            if source.is_reserved {
+                return Err(refused(id, "is reserved and cannot be aliased"));
+            }
+            if aliased(tx, id).await? {
+                return Err(refused(id, "cannot be aliased: an alias points at it"));
+            }
+            if target.status != CANONICAL {
+                return Err(refused(
+                    &target.id,
+                    "is not CANONICAL, so it cannot be an alias target",
+                ));
+            }
+            Some((ALIAS, Some(target.id)))
+        }
+        (Op::Retire, _) => {
+            if source.status != PROPOSED && source.status != CANONICAL {
+                return Err(refused(
+                    id,
+                    "is an ALIAS or RETIRED; RetireTag moves a PROPOSED or CANONICAL tag",
+                ));
+            }
+            if source.is_reserved {
+                return Err(refused(id, "is reserved and cannot be retired"));
+            }
+            if aliased(tx, id).await? {
+                return Err(refused(id, "cannot be retired: an alias points at it"));
+            }
+            Some((RETIRED, None))
+        }
+        (Op::Alias { .. }, None) => {
+            // `lock` answered every id it was given or `unknown` refused it.
+            tracing::error!(%id, "tag-db lost an AliasTag target it had locked");
+            return Err(Status::internal("storage error").into());
+        }
+    })
 }
 
 /// Lock the rows of `id` and `target` in ascending order of their names,
@@ -352,33 +371,36 @@ async fn lock(
     id: &str,
     target: Option<&str>,
 ) -> Result<HashMap<String, Locked>, Fail> {
-    let mut named: Vec<(String, String)> = Vec::with_capacity(2);
+    // (name, the id as requested, the id as stored).
+    let mut named: Vec<(String, String, String)> = Vec::with_capacity(2);
     for want in std::iter::once(id).chain(target) {
         // A non-locking read: the name says where this row falls in the
         // order. A name never changes, so the order read here holds.
-        let found = sqlx::query("SELECT name FROM tag WHERE id = ? AND deleted_at IS NULL")
+        let found = sqlx::query("SELECT id, name FROM tag WHERE id = ? AND deleted_at IS NULL")
             .bind(want)
             .fetch_optional(&mut **tx)
             .await?;
         if let Some(row) = found {
-            named.push((row.try_get("name")?, want.to_string()));
+            let stored: String = row.try_get("id")?;
+            named.push((row.try_get("name")?, want.to_string(), stored));
         }
     }
     named.sort_unstable();
 
     let mut locked = HashMap::with_capacity(named.len());
-    for (_, want) in named {
+    for (_, want, stored) in named {
         let found = sqlx::query(
             "SELECT status, version, is_reserved FROM tag
               WHERE id = ? AND deleted_at IS NULL FOR UPDATE",
         )
-        .bind(&want)
+        .bind(&stored)
         .fetch_optional(&mut **tx)
         .await?;
         if let Some(row) = found {
             locked.insert(
                 want,
                 Locked {
+                    id: stored,
                     status: row.try_get("status")?,
                     version: row.try_get("version")?,
                     is_reserved: row.try_get("is_reserved")?,

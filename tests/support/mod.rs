@@ -75,7 +75,7 @@ fn base() -> String {
 pub struct World {
     pub db: TagDb,
     pub pool: MySqlPool,
-    /// The version `apply` reported, which is what "migrations 1-3 apply"
+    /// The version `apply` reported, which is what "migrations 1-4 apply"
     /// means: the ledger's answer, not a count of tables.
     pub applied: u64,
 }

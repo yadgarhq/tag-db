@@ -14,7 +14,7 @@
 
 use yadgar_tag_db::schema;
 
-const FROZEN: [(u64, &str, &str); 3] = [
+const FROZEN: [(u64, &str, &str); 4] = [
     (
         1,
         "create_tag",
@@ -29,6 +29,11 @@ const FROZEN: [(u64, &str, &str); 3] = [
         3,
         "seed_reserved_tags",
         "3a473130c89abee21da6907ad43dee250e39dfcd7785298aeb62ca92cba52bfb",
+    ),
+    (
+        4,
+        "exact_tag_ids",
+        "7b9c944e9cdcf4ed3e8d3e0be4d9250dac80e020b65bceaa320645e9042910c7",
     ),
 ];
 
