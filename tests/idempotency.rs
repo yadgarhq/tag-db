@@ -249,3 +249,23 @@ async fn a_curation_call_with_no_key_records_no_claim() {
         .expect("count");
     assert_eq!(claims, claims_before);
 }
+
+#[tokio::test]
+async fn a_key_and_the_same_key_with_a_trailing_space_are_distinct_claims() {
+    let w = World::fresh("tag_db_idem_key_pad").await;
+    let wip = w.resolve(&["wip"]).await[0].id.clone();
+    let other = w.resolve(&["other"]).await[0].id.clone();
+    let claims = w.claims().await;
+
+    w.retire(&wip, 1, key("k9")).await.expect("retire under k9");
+    // Under a PAD SPACE collation `k9 ` is `k9`: this would replay the
+    // retire's answer, or refuse the other payload.
+    let second = w
+        .retire(&other, 1, key("k9 "))
+        .await
+        .expect("its own claim");
+
+    assert_eq!(second.id, other);
+    assert_eq!(w.row("other").await.status, RETIRED);
+    assert_eq!(w.claims().await, claims + 2);
+}

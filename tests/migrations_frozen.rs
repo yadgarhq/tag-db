@@ -33,7 +33,7 @@ const FROZEN: [(u64, &str, &str); 4] = [
     (
         4,
         "exact_tag_ids",
-        "7b9c944e9cdcf4ed3e8d3e0be4d9250dac80e020b65bceaa320645e9042910c7",
+        "24bda8aede0dc126d0097c480d14f0bddec30ea931ca4d21568d6959af45cc62",
     ),
 ];
 

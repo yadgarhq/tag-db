@@ -235,6 +235,15 @@ impl World {
             .get("n")
     }
 
+    /// How many idempotency claims `tag_write` holds: a refused call must
+    /// leave none behind.
+    pub async fn claims(&self) -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM tag_write")
+            .fetch_one(&self.pool)
+            .await
+            .expect("count claims")
+    }
+
     /// Every row's `(name, usage_count, version)`, to prove a call changed none.
     pub async fn snapshot(&self) -> Vec<(String, u64, u64)> {
         sqlx::query("SELECT name, usage_count, version FROM tag ORDER BY name")
