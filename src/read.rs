@@ -174,7 +174,7 @@ async fn by_id(conn: &mut MySqlConnection, ids: &[&str]) -> Result<HashMap<Strin
         return Ok(HashMap::new());
     }
     let holes = vec!["?"; ids.len()].join(", ");
-    let sql = format!("SELECT {COLUMNS} FROM tag WHERE id IN ({holes})");
+    let sql = format!("SELECT {COLUMNS} FROM tag WHERE id IN ({holes}) AND deleted_at IS NULL");
     // AUDIT: the interpolations are this module's column list and a count of
     // `?` placeholders; every id is bound.
     let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
@@ -195,11 +195,13 @@ async fn by_id(conn: &mut MySqlConnection, ids: &[&str]) -> Result<HashMap<Strin
 /// row's target) and every ALIAS id that points at it (OR9 (a)). An unknown
 /// name, a prefix match with no row of its own included, is an empty set.
 async fn expand_one(conn: &mut MySqlConnection, name: &str) -> Result<TagExpansion, Status> {
-    let row = sqlx::query("SELECT id, status, canonical_urn FROM tag WHERE name = ?")
-        .bind(name)
-        .fetch_optional(&mut *conn)
-        .await
-        .map_err(internal)?;
+    let row = sqlx::query(
+        "SELECT id, status, canonical_urn FROM tag WHERE name = ? AND deleted_at IS NULL",
+    )
+    .bind(name)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(internal)?;
     let Some(row) = row else {
         return Ok(TagExpansion {
             name: name.into(),
@@ -218,7 +220,8 @@ async fn expand_one(conn: &mut MySqlConnection, name: &str) -> Result<TagExpansi
 
     // One past the bound, to tell "exactly 256" from "more".
     let aliases: Vec<String> = sqlx::query_scalar(
-        "SELECT id FROM tag WHERE canonical_urn = ? AND status = ? ORDER BY id LIMIT ?",
+        "SELECT id FROM tag WHERE canonical_urn = ? AND status = ? AND deleted_at IS NULL \
+         ORDER BY id LIMIT ?",
     )
     .bind(&canonical_id)
     .bind(ALIAS_I8)

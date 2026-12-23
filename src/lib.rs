@@ -13,6 +13,7 @@
 pub mod boot;
 mod read;
 pub mod resolve;
+pub mod retry;
 pub mod rotate;
 mod rows;
 pub mod schema;

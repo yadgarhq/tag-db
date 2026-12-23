@@ -27,6 +27,7 @@ use yadgar_store::idem::{self, Claim, ClaimTable, Claimed, IdemError};
 
 use crate::pb::yadgar::common::v1::Scope;
 use crate::pb::yadgar::tag::v1::*;
+use crate::retry::Retry;
 use crate::service::TagDb;
 use crate::status::{check_count, check_names, deadlocked, distinct, internal};
 use crate::txn::{self, Held};
@@ -37,10 +38,6 @@ pub const RESOLVE_TAGS: &str = "ResolveTags";
 
 /// The claim table migration 2 creates.
 pub const CLAIM_TABLE: &str = "tag_write";
-
-/// How many times a deadlocked transaction runs again before the call answers
-/// `UNAVAILABLE` (the plan's "Lock order", #776).
-pub const DEADLOCK_RETRIES: u32 = 3; // ADR-0569-EXCEPTION(CB): a ruled contract bound, not a deployment knob.
 
 const ORG: i8 = 3;
 const CANONICAL: i8 = TagStatus::Canonical as i8;
@@ -105,7 +102,7 @@ impl TagDb {
         let names = distinct(&req.tags);
         let mut held = txn::acquire(&self.pool, deadline).await?;
         if req.reject_unknown {
-            return read_only(held.conn(), &names).await;
+            return read_only(&mut held, &names).await;
         }
 
         let scope = req.scope.clone().unwrap_or_default();
@@ -118,22 +115,12 @@ impl TagDb {
             rpc: RESOLVE_TAGS,
             caller: None,
         };
-        let mut retries = 0;
+        let mut retry = Retry::new(deadline);
         loop {
             match write_once(&mut held, &scope, &claim, &payload, &names).await {
                 Ok(response) => return Ok(response),
                 Err(Fail::Answer(status)) => return Err(status),
-                Err(Fail::Deadlock(e)) => {
-                    let spent = deadline.remaining().is_some_and(|left| left.is_zero());
-                    if retries == DEADLOCK_RETRIES || spent {
-                        tracing::warn!(error = %e, retries, "tag-db ResolveTags deadlocked; giving up");
-                        return Err(Status::unavailable(
-                            "the tags could not be resolved under contention — retry",
-                        ));
-                    }
-                    retries += 1;
-                    tracing::info!(retries, "tag-db ResolveTags deadlocked; running it again");
-                }
+                Err(Fail::Deadlock(e)) => retry.again(&e)?,
             }
         }
     }
@@ -229,21 +216,24 @@ async fn count(tx: &mut Transaction<'_, MySql>, scope: &Scope, name: &str) -> Re
 /// A read-only call (`reject_unknown = true`): no claim, no count, no row
 /// inserted (ADR-1795, OR2 (a)). A prefix match with no row of its own
 /// answers CANONICAL with an empty id (OR8 (a)).
-async fn read_only(
-    conn: &mut MySqlConnection,
-    names: &[&str],
-) -> Result<ResolveTagsResponse, Status> {
+///
+/// Its reads run in ONE READ COMMITTED transaction (D5: one call, one
+/// transaction), the same isolation as a writing call. It writes nothing, so
+/// it rolls back.
+async fn read_only(held: &mut Held, names: &[&str]) -> Result<ResolveTagsResponse, Status> {
+    let mut tx = held.begin_read_committed().await?;
     let mut tags = Vec::with_capacity(names.len());
     let mut unknown = Vec::new();
     for name in names {
-        match exact(&mut *conn, name).await.map_err(internal)? {
-            Some(row) => tags.push(answer(&mut *conn, name, row).await.map_err(fail_status)?),
-            None if under_prefix(&mut *conn, name).await.map_err(internal)? => {
+        match exact(&mut *tx, name).await.map_err(internal)? {
+            Some(row) => tags.push(answer(&mut tx, name, row).await.map_err(fail_status)?),
+            None if under_prefix(&mut *tx, name).await.map_err(internal)? => {
                 tags.push(resolved(name, name, CANONICAL, false, ""));
             }
             None => unknown.push(format!("{name:?}")),
         }
     }
+    tx.rollback().await.map_err(internal)?;
     if unknown.is_empty() {
         Ok(ResolveTagsResponse { tags })
     } else {
@@ -269,13 +259,21 @@ struct Found {
     canonical_urn: Option<String>,
 }
 
-/// The row named exactly `name`, by a non-locking read. Under READ COMMITTED
+/// The row named exactly `name`, by a non-locking read.
+///
+/// **A SOFT-DELETED ROW IS NOT FOUND**, as on every read here and in
+/// `ListTags`. Slice 1 never sets `deleted_at` (Delete is a non-goal of S4),
+/// so this changes nothing today. The unique key on `name` spans deleted
+/// rows, though: a writing call that names a deleted tag collides with it,
+/// cannot read the row back, and answers `INTERNAL` with its transaction
+/// rolled back. It never counts or revives the deleted row. The stage that
+/// adds delete decides what such a name resolves to. Under READ COMMITTED
 /// it sees the latest committed row, and this transaction's own writes.
 async fn exact<'c, E>(conn: E, name: &str) -> Result<Option<Found>, sqlx::Error>
 where
     E: sqlx::Executor<'c, Database = MySql>,
 {
-    sqlx::query("SELECT id, status, canonical_urn FROM tag WHERE name = ?")
+    sqlx::query("SELECT id, status, canonical_urn FROM tag WHERE name = ? AND deleted_at IS NULL")
         .bind(name)
         .fetch_optional(conn)
         .await?
@@ -297,7 +295,7 @@ where
 {
     let hit = sqlx::query(
         "SELECT 1 FROM tag
-          WHERE is_prefix = TRUE AND status = ?
+          WHERE is_prefix = TRUE AND status = ? AND deleted_at IS NULL
             AND CHAR_LENGTH(name) < CHAR_LENGTH(?)
             AND LEFT(?, CHAR_LENGTH(name)) = name
           LIMIT 1",
@@ -317,7 +315,7 @@ async fn answer(conn: &mut MySqlConnection, name: &str, row: Found) -> Result<Re
         return Ok(resolved(name, name, row.status, false, &row.id));
     }
     let target = row.canonical_urn.unwrap_or_default();
-    let found = sqlx::query("SELECT name, status FROM tag WHERE id = ?")
+    let found = sqlx::query("SELECT name, status FROM tag WHERE id = ? AND deleted_at IS NULL")
         .bind(&target)
         .fetch_optional(&mut *conn)
         .await?;
