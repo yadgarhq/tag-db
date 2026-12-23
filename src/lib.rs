@@ -4,17 +4,23 @@
 //! transaction (D5), and the logic service `tag` reaches this store only over
 //! gRPC — never by opening a connection of its own.
 //!
-//! This is the skeleton stage (S3 of `plans/the-tag-module.md`): boot, TLS, the
-//! schema and the reserved-tag seed. Every `TagDbService` RPC answers
-//! `UNIMPLEMENTED` until S4 and S5 land.
+//! S3 of `plans/the-tag-module.md` built boot, TLS, the schema and the
+//! reserved-tag seed. S4 serves `ResolveTags`, `BatchGetTags`, `ExpandTags`
+//! and `ListTags`. The three curation RPCs answer `UNIMPLEMENTED` until S5.
 
 #![forbid(unsafe_code)]
 
 pub mod boot;
+mod read;
+pub mod resolve;
+pub mod retry;
 pub mod rotate;
+mod rows;
 pub mod schema;
 pub mod seed;
 pub mod service;
+pub mod status;
+pub mod txn;
 
 /// Generated from the vendored contract (D16, D70).
 ///

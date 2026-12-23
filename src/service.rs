@@ -1,15 +1,18 @@
 //! `TagDbService`: the RPC surface and its instrumentation.
 //!
-//! S3 is the skeleton: every RPC is served, recorded, and answered
-//! `UNIMPLEMENTED`. S4 implements `ResolveTags`, `BatchGetTags`, `ExpandTags`
-//! and `ListTags`; S5 the three curation RPCs (`plans/the-tag-module.md`).
+//! S4 implements `ResolveTags` (`resolve`) and the three reads `ListTags`,
+//! `BatchGetTags` and `ExpandTags` (`read`). The three curation RPCs are
+//! served, recorded and answered `UNIMPLEMENTED` until S5
+//! (`plans/the-tag-module.md`). What a handler does HERE is read the caller's
+//! deadline, start a `Call`, hand off, and record what came back.
 //!
-//! **RECORDED EVEN THOUGH IT DOES NOTHING.** A call that reaches this module is
-//! a call a dashboard must see, and a caller wired before S4 lands is exactly
-//! the one worth noticing (D67).
+//! **A STUB IS RECORDED EVEN THOUGH IT DOES NOTHING.** A call that reaches
+//! this module is a call a dashboard must see, and a caller wired before S5
+//! lands is exactly the one worth noticing (D67).
 
 use sqlx::MySqlPool;
 use tonic::{Request, Response, Status};
+use yadgar_dial::Deadline;
 use yadgar_telemetry::estimator::Class;
 use yadgar_telemetry::grpc::status_name;
 use yadgar_telemetry::observe::{Call, Outcome};
@@ -24,7 +27,7 @@ use crate::pb::yadgar::tag::v1::*;
 pub const SERVICE: &str = "tag-db";
 
 pub struct TagDb {
-    pool: MySqlPool,
+    pub(crate) pool: MySqlPool,
 }
 
 impl TagDb {
@@ -32,8 +35,7 @@ impl TagDb {
         Self { pool }
     }
 
-    /// The pool every RPC will run its one transaction on (D5). Unused by
-    /// the S3 stubs.
+    /// The pool every RPC runs its one transaction on (D5).
     pub fn pool(&self) -> &MySqlPool {
         &self.pool
     }
@@ -53,8 +55,8 @@ fn tel_scope(scope: &Option<Scope>) -> yadgar_telemetry::observe::Scope {
     }
 }
 
-/// What a successful call would record. No S3 call succeeds; this is the
-/// shape S4 fills in.
+/// What every handler records. `rows` is the one field that differs: the row
+/// count for a list is the LIST, not one.
 fn envelope<T: prost::Message + std::fmt::Debug>(response: &T, rows: u32) -> Outcome {
     Outcome {
         status: "OK",
@@ -66,12 +68,12 @@ fn envelope<T: prost::Message + std::fmt::Debug>(response: &T, rows: u32) -> Out
     }
 }
 
-/// The refusal every S3 RPC answers. It names the RPC, so a caller (and
+/// The refusal every curation RPC answers until S5. It names the RPC, so a caller (and
 /// `tests/rpcs.rs`) can tell this module's stub from a server that does not
 /// serve `TagDbService` at all, which answers `UNIMPLEMENTED` too.
 fn not_yet(rpc: &str) -> Status {
     Status::unimplemented(format!(
-        "TagDbService.{rpc} is not implemented in this tag-db release (S3 skeleton)"
+        "TagDbService.{rpc} is not implemented in this tag-db release (curation lands in S5)"
     ))
 }
 
@@ -97,28 +99,64 @@ impl TagDbService for TagDb {
         &self,
         request: Request<ResolveTagsRequest>,
     ) -> Result<Response<ResolveTagsResponse>, Status> {
-        stub("ResolveTags", Kind::Write, &request.get_ref().scope).await
+        let deadline = Deadline::of(&request);
+        let req = request.into_inner();
+        let call = Call::start(SERVICE, "ResolveTags", Kind::Write, tel_scope(&req.scope));
+        call.run(
+            async move { self.resolve(req, deadline).await },
+            |r| envelope(r, r.tags.len() as u32),
+            status_name,
+        )
+        .await
+        .map(Response::new)
     }
 
     async fn batch_get_tags(
         &self,
         request: Request<BatchGetTagsRequest>,
     ) -> Result<Response<BatchGetTagsResponse>, Status> {
-        stub("BatchGetTags", Kind::Read, &request.get_ref().scope).await
+        let deadline = Deadline::of(&request);
+        let req = request.into_inner();
+        let call = Call::start(SERVICE, "BatchGetTags", Kind::Read, tel_scope(&req.scope));
+        call.run(
+            async move { self.batch_get(req, deadline).await },
+            |r| envelope(r, r.tags.len() as u32),
+            status_name,
+        )
+        .await
+        .map(Response::new)
     }
 
     async fn expand_tags(
         &self,
         request: Request<ExpandTagsRequest>,
     ) -> Result<Response<ExpandTagsResponse>, Status> {
-        stub("ExpandTags", Kind::Read, &request.get_ref().scope).await
+        let deadline = Deadline::of(&request);
+        let req = request.into_inner();
+        let call = Call::start(SERVICE, "ExpandTags", Kind::Read, tel_scope(&req.scope));
+        call.run(
+            async move { self.expand(req, deadline).await },
+            |r| envelope(r, r.expansions.len() as u32),
+            status_name,
+        )
+        .await
+        .map(Response::new)
     }
 
     async fn list_tags(
         &self,
         request: Request<ListTagsRequest>,
     ) -> Result<Response<ListTagsResponse>, Status> {
-        stub("ListTags", Kind::Read, &request.get_ref().scope).await
+        let deadline = Deadline::of(&request);
+        let req = request.into_inner();
+        let call = Call::start(SERVICE, "ListTags", Kind::Read, tel_scope(&req.scope));
+        call.run(
+            async move { self.list(req, deadline).await },
+            |r| envelope(r, r.tags.len() as u32),
+            status_name,
+        )
+        .await
+        .map(Response::new)
     }
 
     async fn promote_tag(

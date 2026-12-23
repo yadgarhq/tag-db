@@ -1,12 +1,14 @@
-//! S3 serves `TagDbService` and implements none of it: every one of the seven
-//! RPCs answers `UNIMPLEMENTED` until S4 and S5 land.
+//! `TagDbService` over the wire. S4 implements `ResolveTags`, `BatchGetTags`,
+//! `ExpandTags` and `ListTags`; the three curation RPCs answer
+//! `UNIMPLEMENTED` until S5 lands.
 //!
 //! **OVER THE WIRE, AND WITH THE SERVICE'S OWN MESSAGE.** A server that never
 //! registered `TagDbService` also answers `UNIMPLEMENTED` for every path, so the
 //! status alone would pass against a binary that serves nothing. Each case
 //! therefore also asserts the message the stub writes, which names the RPC.
 //!
-//! No engine is involved: the pool is lazy and the stubs never touch it.
+//! No engine is involved: the pool is lazy and points nowhere, so the stubs
+//! never touch it and `ListTags` fails to acquire within half a second.
 
 use std::time::Duration;
 
@@ -40,6 +42,7 @@ async fn serve() -> Channel {
     })
     .expect("limits");
     let pool = sqlx::mysql::MySqlPoolOptions::new()
+        .acquire_timeout(Duration::from_millis(500))
         .connect_lazy("mysql://unused:unused@127.0.0.1:1/unused")
         .expect("a lazy pool opens no connection");
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
@@ -87,25 +90,9 @@ fn assert_stub(rpc: &str, status: &tonic::Status) {
 }
 
 #[tokio::test]
-async fn every_tag_db_service_rpc_answers_unimplemented() {
+async fn the_three_curation_rpcs_answer_unimplemented() {
     let channel = serve().await;
     let cases = [
-        (
-            "ResolveTags",
-            call(&channel, "ResolveTags", ResolveTagsRequest::default()).await,
-        ),
-        (
-            "BatchGetTags",
-            call(&channel, "BatchGetTags", BatchGetTagsRequest::default()).await,
-        ),
-        (
-            "ExpandTags",
-            call(&channel, "ExpandTags", ExpandTagsRequest::default()).await,
-        ),
-        (
-            "ListTags",
-            call(&channel, "ListTags", ListTagsRequest::default()).await,
-        ),
         (
             "PromoteTag",
             call(&channel, "PromoteTag", PromoteTagRequest::default()).await,
@@ -119,8 +106,47 @@ async fn every_tag_db_service_rpc_answers_unimplemented() {
             call(&channel, "RetireTag", RetireTagRequest::default()).await,
         ),
     ];
-    assert_eq!(cases.len(), 7, "TagDbService declares seven RPCs");
     for (rpc, status) in &cases {
         assert_stub(rpc, status);
+    }
+}
+
+/// S4's four RPCs are served, not stubbed. Each request below is refused
+/// before it reaches the engine, or fails to reach the unreachable one, and
+/// neither is `UNIMPLEMENTED`.
+#[tokio::test]
+async fn the_four_s4_rpcs_are_served() {
+    let channel = serve().await;
+    let cases = [
+        (
+            "ResolveTags",
+            call(
+                &channel,
+                "ResolveTags",
+                ResolveTagsRequest {
+                    tags: vec!["Foo".into()],
+                    ..Default::default()
+                },
+            )
+            .await,
+        ),
+        (
+            "BatchGetTags",
+            call(&channel, "BatchGetTags", BatchGetTagsRequest::default()).await,
+        ),
+        (
+            "ExpandTags",
+            call(&channel, "ExpandTags", ExpandTagsRequest::default()).await,
+        ),
+        (
+            "ListTags",
+            call(&channel, "ListTags", ListTagsRequest::default()).await,
+        ),
+    ];
+    for (rpc, status) in &cases {
+        assert_ne!(status.code(), Code::Unimplemented, "{rpc}: {status:?}");
+    }
+    for (rpc, status) in &cases[..3] {
+        assert_eq!(status.code(), Code::InvalidArgument, "{rpc}: {status:?}");
     }
 }

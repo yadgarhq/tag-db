@@ -53,6 +53,11 @@ pub fn dsn() -> String {
 /// rsplit finds the second slash of `mysql://` when the DSN names no database,
 /// and silently builds `mysql://<db>` — a URL with the database in the host
 /// position, which fails to connect for a reason nothing in the error mentions.
+/// [`base`], for a test that opens a pool of its own beside the fixture's.
+pub fn base_dsn() -> String {
+    base()
+}
+
 fn base() -> String {
     let dsn = dsn();
     let after_scheme = dsn.find("://").map(|i| i + 3).unwrap_or(0);
@@ -64,8 +69,9 @@ fn base() -> String {
 
 /// A service and the pool behind it, dropped and recreated per test.
 ///
-/// The POOL is exposed deliberately: S3 has no RPC that reads or writes a row,
-/// so every schema assertion reaches the table directly.
+/// The POOL is exposed deliberately: schema assertions, and the S4 fixtures
+/// that need a row no S4 RPC can write (an ALIAS, a RETIRED or a prefix row),
+/// reach the table directly.
 pub struct World {
     pub db: TagDb,
     pub pool: MySqlPool,
@@ -78,6 +84,13 @@ impl World {
     /// A fresh database named `name`, migrated to head through the same
     /// `migrate::apply` call `main` makes.
     pub async fn fresh(name: &str) -> Self {
+        Self::with_pool_size(name, FIXTURE_POOL_SIZE).await
+    }
+
+    /// The same service against a pool of exactly `max_connections`, for the
+    /// tests whose subject is contention: they name their own number, so a
+    /// change to the fixture default cannot quietly stop them racing.
+    pub async fn with_pool_size(name: &str, max_connections: u32) -> Self {
         assert_test_db_name(name);
         let mut root = sqlx::MySqlConnection::connect(&dsn())
             .await
@@ -93,7 +106,7 @@ impl World {
                 .expect("ddl");
         }
         let pool = sqlx::mysql::MySqlPoolOptions::new()
-            .max_connections(FIXTURE_POOL_SIZE)
+            .max_connections(max_connections)
             .connect(&format!("{}/{name}", base()))
             .await
             .expect("pool");
@@ -107,7 +120,36 @@ impl World {
             applied,
         }
     }
+
+    /// The same service against ONE connection that waits `acquire_timeout`
+    /// for it: the pool the ADR-1019 deadline tests exhaust by holding it.
+    ///
+    /// Migrated on the fixture pool first and then swapped: migration holds
+    /// two connections at once (`store`'s `MIN_CONNECTIONS`), so a one-wide
+    /// pool cannot migrate its own database.
+    pub async fn exhaustible(name: &str, acquire_timeout: std::time::Duration) -> Self {
+        let migrated = Self::fresh(name).await;
+        migrated.pool.close().await;
+        let pool = sqlx::mysql::MySqlPoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(acquire_timeout)
+            .connect(&format!("{}/{name}", base()))
+            .await
+            .expect("pool");
+        Self {
+            db: TagDb::new(pool.clone()),
+            pool,
+            applied: migrated.applied,
+        }
+    }
 }
+
+// The row-level helpers the S4 suites share: seeding rows the RPCs under test
+// cannot create yet (an ALIAS needs S5's curation), and reading a row back to
+// assert what a call counted.
+mod rows;
+#[allow(unused_imports)]
+pub use rows::*;
 
 /// The migration lock as `main` builds it, with the chart's shipped wait.
 /// Stated in the TEST because `yadgar-store` has no default for it (ADR-0569).

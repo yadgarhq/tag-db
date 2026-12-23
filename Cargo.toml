@@ -100,16 +100,27 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 thiserror = "2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+# A PROPOSED or prefix-matched tag's id is `yadgar:tag:<uuidv7>` (D42):
+# time-ordered, so `ListTags`' keyset pages and the primary key's locality
+# behave. The seed's UUIDv5 ids are literals in migration 3.
+uuid = { version = "1", features = ["v7"] }
+
+# THE CALLER'S DEADLINE (ADR-1019). `yadgar_dial::Deadline` reads the incoming
+# `grpc-timeout` once at handler entry, and `txn::acquire` bounds the pool wait
+# by what is left of it, `DEADLINE_MARGIN` included, so this module answers
+# DEADLINE_EXCEEDED itself before tonic drops the handler. The chart's
+# `database.acquireTimeoutSeconds` stays, as the ceiling.
+#
+# A NORMAL DEPENDENCY SINCE S4, NOT A DEV ONE, as in task-db. It was named only
+# so `tests/chart_request_deadline.rs` could read `min_request_timeout()` back;
+# that test still does. Every crate dial links was already in Cargo.lock
+# through the dev side. This binary still dials nothing.
+yadgar-dial = { git = "https://github.com/yadgarhq/dial.git", tag = "v0.2.39" }
 
 [build-dependencies]
 tonic-prost-build = "0.14"
 
 [dev-dependencies]
-# `tests/chart_request_deadline.rs` reads `min_request_timeout()` back, to hold
-# the chart's acquire ceiling below the lowest request timeout a caller can
-# set (ADR-1006). The deadline-bounded acquire (ADR-1019) arrives with the first
-# RPC that touches the engine (S4); until then nothing shipped links dial.
-yadgar-dial = { git = "https://github.com/yadgarhq/dial.git", tag = "v0.2.39" }
 # The seed test recomputes each seeded id as UUIDv5 over the tag namespace and
 # the name (D35, D86), so the literals in the migration are checked, not trusted.
 uuid = { version = "1", features = ["v5"] }
