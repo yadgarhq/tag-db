@@ -1,0 +1,6 @@
+apiVersion: v2
+name: tag-db
+description: The tag module's -db twin — the only writer of the tag vocabulary.
+type: application
+version: 0.1.0
+appVersion: "0.1.0"

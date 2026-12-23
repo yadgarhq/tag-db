@@ -1,0 +1,152 @@
+//! This module's migrations. `yadgar-store` runs them; it never holds them (D7).
+//!
+//! Migrations are APPENDED, never edited. A store that has applied version 1
+//! never applies it again, and `yadgar-store` refuses to boot when an applied
+//! migration's bytes changed, so `tests/migrations_frozen.rs` pins each digest.
+//!
+//! One function each rather than one list of literals: a migration is an
+//! independent, immutable unit, and giving each a name puts its reasoning next
+//! to its SQL.
+
+use yadgar_store::migrate::{Migration, MigrationError, MigrationSet};
+
+pub fn migrations() -> Result<MigrationSet, MigrationError> {
+    MigrationSet::new(vec![create_tag(), tag_write_claim(), seed_reserved_tags()])
+}
+
+/// The vocabulary (D51): one row per name.
+///
+/// The `Meta` envelope columns are task-db's. `name` is unique, a departure
+/// from D42 that D86 records: in a vocabulary the name is the lookup key. The
+/// `id` stays the identity every reference uses (`canonical_urn`, curation).
+///
+/// **`name` IS `utf8mb4_bin`.** Under the default `utf8mb4_uca1400_ai_ci`
+/// collation `REGEXP` folds case, so `Foo` would pass the CHECK, and the
+/// unique key would treat `decision` and `Decision` as one name. Binary
+/// collation makes both exact.
+///
+/// **THE CHARSET IS `[a-z0-9.:-]`.** ADR-1624: "The tag charset stays
+/// `[a-z0-9._:-]`, at most 64 characters. No underscore is allowed." The
+/// bracket expression as written lists `_`; the sentence after it and the S3
+/// criterion (`_anchor` is refused) exclude it, so the CHECK does.
+///
+/// **NO `$` ANCHOR.** PCRE's `$` also matches before a final newline, so
+/// `^[a-z0-9.:-]+$` accepts `decision\n`. The CHECK instead refuses any
+/// character outside the set, and `CHAR_LENGTH` bounds the length.
+///
+/// `canonical_urn` carries an index of its own: `ExpandTags` reads every alias
+/// of a target through it (ADR-1799).
+///
+/// `usage_count` changes no `version` (D8 carve-out): `version` guards the
+/// curator's compare-and-set on `status` and `canonical_urn`.
+fn create_tag() -> Migration {
+    Migration {
+        version: 1,
+        name: "create_tag".into(),
+        sql: "CREATE TABLE tag (
+                  id             VARCHAR(96)  NOT NULL PRIMARY KEY,
+                  version        BIGINT UNSIGNED NOT NULL DEFAULT 1,
+                  project_id     VARCHAR(255) NOT NULL,
+                  owner_user_id  VARCHAR(64)  NOT NULL,
+                  team_id        VARCHAR(64)  NOT NULL DEFAULT '',
+                  visibility     TINYINT      NOT NULL,
+                  created_by     VARCHAR(64)  NOT NULL,
+                  updated_by     VARCHAR(64)  NOT NULL,
+                  created_at     TIMESTAMP    NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                  updated_at     TIMESTAMP    NOT NULL DEFAULT CURRENT_TIMESTAMP
+                                              ON UPDATE CURRENT_TIMESTAMP,
+                  deleted_at     TIMESTAMP    NULL DEFAULT NULL,
+                  name           VARCHAR(64)  CHARACTER SET utf8mb4
+                                              COLLATE utf8mb4_bin NOT NULL,
+                  status         TINYINT      NOT NULL,
+                  canonical_urn  VARCHAR(96)  NULL DEFAULT NULL,
+                  usage_count    BIGINT UNSIGNED NOT NULL DEFAULT 0,
+                  is_prefix      BOOL         NOT NULL DEFAULT FALSE,
+                  is_reserved    BOOL         NOT NULL DEFAULT FALSE,
+                  UNIQUE KEY uq_tag_name (name),
+                  KEY ix_tag_canonical_urn (canonical_urn),
+                  CONSTRAINT ck_tag_name CHECK (
+                      CHAR_LENGTH(name) BETWEEN 1 AND 64
+                      AND NOT name REGEXP '[^a-z0-9.:-]'
+                  )
+              ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4"
+            .into(),
+    }
+}
+
+/// The idempotency claim table, in the shape `yadgar-store`'s claim unit reads
+/// and writes (S1, ADR-1620: "Every new -db uses that unit and does not copy
+/// it").
+///
+/// - `idem_key` is `VARCHAR(288)`: task-db's 255 for the writer's own key,
+///   plus 33 for a `<module>:` prefix of at most 32 characters and the colon
+///   (ADR-1643), so a writer can pass any key its own store accepts.
+/// - The three key columns are `utf8mb4_bin`, as the unit's contract says: a
+///   case- or accent-folding collation lets two distinct keys match one row
+///   and replay its response.
+/// - `response` is a `BLOB`, not task-db's `VARBINARY(4096)`: a `ResolveTags`
+///   answer of 32 entries, each two names of up to 64 characters and a
+///   96-character id, can pass 4 KiB.
+/// - `request_fingerprint` exists from the first migration (D9 as amended).
+fn tag_write_claim() -> Migration {
+    Migration {
+        version: 2,
+        name: "tag_write_claim".into(),
+        sql: "CREATE TABLE tag_write (
+                  project_id          VARCHAR(255) NOT NULL,
+                  user_id             VARCHAR(64)  NOT NULL,
+                  idem_key            VARCHAR(288) NOT NULL,
+                  rpc                 VARCHAR(32)  NOT NULL,
+                  response            BLOB         NOT NULL,
+                  request_fingerprint BINARY(32)   NULL DEFAULT NULL,
+                  caller_fingerprint  BINARY(32)   NULL DEFAULT NULL,
+                  created_at          TIMESTAMP    NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                  PRIMARY KEY (project_id, user_id, idem_key)
+              ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin"
+            .into(),
+    }
+}
+
+/// The reserved seed set (ADR-1624), CANONICAL (status 1) and reserved, with
+/// ORG visibility (3). Values are literals; `crate::seed` declares the same
+/// ones for Rust and `tests/seed.rs` holds the two equal.
+///
+/// - Owner and creator: `yadgar_store::SYSTEM_USER_ID` (ADR-1623, ADR-1795 OR4).
+/// - Project: the `yadgarhq/docs` project id (ADR-1795 OR5),
+///   `seed::YADGARHQ_DOCS_PROJECT_ID`.
+/// - Ids: UUIDv5 over `seed::TAG_NAMESPACE` and the name (D35, D86).
+fn seed_reserved_tags() -> Migration {
+    Migration {
+        version: 3,
+        name: "seed_reserved_tags".into(),
+        sql: "INSERT INTO tag
+                  (id, project_id, owner_user_id, visibility, created_by, updated_by,
+                   name, status, is_prefix, is_reserved)
+              VALUES
+                  ('yadgar:tag:adec7a3d-c61b-5cf3-8740-a5de7d98fcf0',
+                   'yadgar:project:01a14eab-0b9f-73b8-9f29-2b32d170b01b',
+                   'yadgar:user:01938a6e-2c00-7000-8000-000000000001', 3,
+                   'yadgar:user:01938a6e-2c00-7000-8000-000000000001',
+                   'yadgar:user:01938a6e-2c00-7000-8000-000000000001',
+                   'feedback', 1, FALSE, TRUE),
+                  ('yadgar:tag:7c290f69-dc22-5287-bd8f-4d4e063672ef',
+                   'yadgar:project:01a14eab-0b9f-73b8-9f29-2b32d170b01b',
+                   'yadgar:user:01938a6e-2c00-7000-8000-000000000001', 3,
+                   'yadgar:user:01938a6e-2c00-7000-8000-000000000001',
+                   'yadgar:user:01938a6e-2c00-7000-8000-000000000001',
+                   'decision', 1, FALSE, TRUE),
+                  ('yadgar:tag:614266b6-6136-5228-a2d2-4df975738a3e',
+                   'yadgar:project:01a14eab-0b9f-73b8-9f29-2b32d170b01b',
+                   'yadgar:user:01938a6e-2c00-7000-8000-000000000001', 3,
+                   'yadgar:user:01938a6e-2c00-7000-8000-000000000001',
+                   'yadgar:user:01938a6e-2c00-7000-8000-000000000001',
+                   'agent-prompt', 1, FALSE, TRUE),
+                  ('yadgar:tag:de296bea-af88-543f-9c15-63e57e562837',
+                   'yadgar:project:01a14eab-0b9f-73b8-9f29-2b32d170b01b',
+                   'yadgar:user:01938a6e-2c00-7000-8000-000000000001', 3,
+                   'yadgar:user:01938a6e-2c00-7000-8000-000000000001',
+                   'yadgar:user:01938a6e-2c00-7000-8000-000000000001',
+                   'ledger-', 1, TRUE, TRUE)"
+            .into(),
+    }
+}

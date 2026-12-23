@@ -1,0 +1,6 @@
+# What this module vendors from yadgarhq/proto (D70). A subset, not the whole
+# set. yadgar/tag/v1 imports yadgar/common/v1, and both are listed so the pair
+# this build compiles is stated here rather than implied by the import graph.
+# Well-known types are not emitted; protoc supplies them.
+yadgar/common/v1
+yadgar/tag/v1

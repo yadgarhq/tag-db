@@ -1,0 +1,523 @@
+# In git the image points at a moving TAG; the PUBLISHED chart pins a DIGEST,
+# rewritten by ci-release at package time (D65). The two differ deliberately: a
+# chart in git that pinned a digest would need a commit per release, and a
+# published chart that pointed at a tag would not be reproducible.
+# Install from the published OCI chart (oci://ghcr.io/yadgarhq/charts/tag-db); the
+# release pins it to the image digest. A checkout of chart/ renders `latest`, a
+# moving tag, and is for development only.
+image:
+  repository: ghcr.io/yadgarhq/tag-db
+  tag: latest
+
+# At least two, always (D55). D18's cache coherence, D23's client-side balancing
+# and D47's atomic claim are multi-replica behaviours; one replica makes an
+# entire category of defect unreachable.
+replicaCount: 2
+
+# Requests are MANDATORY: an HPA cannot compute utilisation without them, and a
+# pod with no request is BestEffort and evicted first (D68). Memory has a limit;
+# CPU deliberately does not — throttling a latency-bound service is the opposite
+# of what scaling out is for.
+resources:
+  requests:
+    cpu: 50m
+    memory: 64Mi
+  limits:
+    memory: 256Mi
+
+# D80: the platform is a deployment choice, so every number the binary needs is
+# a value here rather than a default only a fork can reach. These four were
+# compiled-in defaults until now, and three of them describe the REFERENCE
+# engine specifically — a stock MariaDB on 3306 allowing 151 connections. An
+# adopter on RDS, Aurora, Cloud SQL or Azure MySQL has different numbers and had
+# nothing to set.
+database:
+  host: tag-db-mariadb
+  # Azure MySQL flexible-server and proxied setups do not all speak 3306.
+  port: 3306
+  name: tag
+  user: tag
+  passwordSecret: tag-db-password
+
+  # HOW TLS IS NEGOTIATED to the engine, and how far the engine's identity is
+  # checked. One of: disabled, preferred, required, verify-identity.
+  #
+  # `required` is the shipped default: it encrypts and checks no certificate, so
+  # nothing about the reference deployment changes. `verify-identity` is THE
+  # ONLY MODE THAT CHECKS THE ENGINE IS WHO IT CLAIMS — what an adopter on RDS,
+  # Aurora, Cloud SQL or Azure MySQL wants, and what no value could ask for
+  # until this key existed, because the binary read a BOOLEAN and the only
+  # reachable answers were "encrypt" and "do not". D80 makes that a value here
+  # rather than a recompile.
+  #
+  # IT NEEDS `sslCaSecret` BELOW SET TOO, unless the engine's certificate is
+  # signed by a public root — an Azure MySQL flexible server is. Without it sqlx
+  # checks against the PUBLIC web roots, which sign no RDS, Aurora or
+  # operator-issued engine certificate, so the connection is refused. The two
+  # values move together or neither moves.
+  #
+  # `verify-ca` IS GONE AND SETTING IT NOW CRASH-LOOPS THE POD. It was listed
+  # here and it named a check nothing performed. Measured in sqlx 0.9: the trust
+  # store is seeded with the public web roots BEFORE the configured authority is
+  # appended, so naming a CA widens trust and never restricts it; and every mode
+  # but `verify-identity` routes through a verifier that maps a hostname
+  # mismatch to a verified assertion. Together those accept any publicly-trusted
+  # certificate for ANY name — a stranger holding a certificate for their own
+  # domain passed as the engine, and the mode reported success. `store` refuses
+  # it at boot rather than offering it, so a deployment carrying this value
+  # fails to start with a message naming `verify-identity`. Nothing in this
+  # estate runs it; the value is removed here so the chart stops offering what
+  # the binary now refuses.
+  #
+  # `preferred` is sqlx's own default and is offered only so that choosing it is
+  # a decision somebody wrote down: it falls back to an UNENCRYPTED connection
+  # when the engine will not negotiate TLS, silently, and this module's deny.toml
+  # accepts RUSTSEC-2023-0071 on the strength of TLS being in force.
+  #
+  # It governs BOTH connections the pod opens — D7's boot probe and the serving
+  # pool — because both are built from one set of options. An unrecognised value
+  # refuses the boot rather than selecting something.
+  sslMode: required
+
+  # THE AUTHORITY `sslMode: verify-identity` CHECKS AGAINST, as a Secret this
+  # chart mounts and whose path the binary is handed in `DB_SSL_CA_FILE`.
+  #
+  # EMPTY IS THE SHIPPED DEPLOYMENT AND IS LEGITIMATE, not a missing value. Under
+  # `required` — the default — no certificate is checked at all, so there is
+  # nothing for an authority to do. It is also legitimate under `verify-identity`
+  # on an Azure MySQL flexible server, whose engine certificate is signed by a
+  # PUBLIC root sqlx already trusts. Empty renders no environment variable, no
+  # mount and no volume, and the binary reads it as no authority rather than as
+  # an unopenable empty path.
+  #
+  # A PATH INTO A MOUNTED SECRET, never a PEM pasted into this file (D80). A file
+  # is what a Secret, a ConfigMap and a bare VM all produce, and it is what
+  # ROTATES: a CA in git is correct only until the rotation nobody followed.
+  # Unlike `tls.certSecret` this one holds no private key — it is the public
+  # certificate of whoever signed the engine — so the reason it is a Secret is
+  # only that a Secret is what an issuer writes.
+  # SET, THE SECRET MUST EXIST: this mount is required rather than optional,
+  # unlike the serving certificate's. sqlx opens the CA and its error names no
+  # path, so a FailedMount event that names this Secret is the more useful
+  # failure than a pathless io error attributed to the engine.
+  sslCaSecret: ""
+  # The key inside that Secret holding the PEM bundle, mounted as `ca.pem`.
+  #
+  # Named rather than assumed: `ca.crt` is what a `kubernetes.io/tls` Secret
+  # written by cert-manager calls it, and a Secret assembled by hand — or an RDS
+  # bundle downloaded from AWS — is free to call it something else.
+  sslCaSecretKey: ca.crt
+
+  # THE OTHER HALF OF D4's ARITHMETIC, and the reason this one is not optional.
+  #
+  # `store`'s `check_engine_headroom` refuses boot when
+  # maxConnections x replicas exceeds engineMaxConnections minus
+  # engineOperatorReserve below, the reserve being what the engine keeps back
+  # so an operator can still log in. 151 is stock MariaDB's number; RDS
+  # derives max_connections from instance size, and a small instance is well
+  # under it. On an engine with a smaller ceiling the pod could not start and
+  # the operator had no value to change.
+  #
+  # 3 PER REPLICA (ADR-1006). The engine is not the only cap: MariaDB also
+  # limits each ACCOUNT, and mariadb-operator writes `maxUserConnections: 20`
+  # on the user it creates for `database.user` (measured live on kind-yadgar,
+  # 2026-10-24; the MariaDB CRD has no knob for it). 3 x 6 (`autoscaling.maxReplicas`)
+  # = 18 fits; the old 8 x 6 = 48 did not, and `store` now refuses that at boot
+  # (`PoolError::WouldExceedUserCap`). Raising this or the replica ceiling needs
+  # the account's limit raised first. The chart-owned app account below
+  # (`appUser`, yaadgaar #411) computes its cap from these knobs, but the pod
+  # does not connect as it until the cutover (ADR-1142 rule 9), so until then
+  # the operator's 20 still binds. NOT YET SAFE MID-ROLL on that account: a
+  # roll at the KEDA ceiling with `maxSurge: 1` runs 7 pods x 3 = 21, over 20.
+  maxConnections: 3
+  engineMaxConnections: 151
+
+  # THE RESERVE ITSELF (ADR-0849). `yadgar-store` compiled this in as `5`
+  # until v0.4.0 deleted it — the right number depends on the engine an
+  # adopter runs and on what else connects to it, the same reasoning as
+  # `engineMaxConnections` above.
+  #
+  # MEASURED AGAINST MariaDB 11.8.9 (`max_connections=10`, `extra_port=0`,
+  # the image default): ten non-admin sessions fill it and the eleventh is
+  # refused with 1040; one session holding `CONNECTION ADMIN` (`SUPER`)
+  # still gets in, as the eleventh, and a second admin session is refused.
+  # So the engine's OWN reserve is one admin connection above
+  # `maxConnections`, and nothing for a non-admin operator — which is what 0
+  # here would leave. `store` refuses a zero value at boot (operator ruling
+  # 2026-10-03); chart/values.schema.json's own minimum is 1 to match.
+  engineOperatorReserve: 5
+
+  # THE POOL'S OWN DURATIONS (ADR-0837). `yadgar-store` v0.4.0 deleted the
+  # three sqlx defaults these replace — 30s, 600s and 1800s — the same shape
+  # `migrationLockTimeoutSeconds` below already took for its own wait.
+  #
+  # `acquireTimeoutSeconds` IS BOUNDED 1..13 (chart/values.schema.json,
+  # ADR-1006): the timeout chain shrinks inward, each hop strictly below its
+  # caller. `tag` reaches this module over `yadgar-dial`, whose request
+  # timeout is a value in `tag`'s chart (ADR-1006 default 14s) that this chart cannot
+  # read; 14s is also the lowest that client accepts (`min_request_timeout`).
+  # An acquire wait equal to or longer than the caller's own deadline could
+  # never surface as THIS pool's error — the caller's timeout would always
+  # land first, one hop further from the cause. 12 leaves two seconds.
+  # `tests/chart_request_deadline.rs` pins the numbers against each other.
+  acquireTimeoutSeconds: 12
+  # How long an idle connection is kept before the pool closes it. Replaces
+  # sqlx's own 600s default.
+  idleTimeoutSeconds: 600
+  # The age at which a connection is retired however busy it is. Replaces
+  # sqlx's own 1800s default.
+  maxLifetimeSeconds: 1800
+
+  # HOW LONG A REPLICA WAITS FOR ANOTHER ONE'S MIGRATION, in seconds, before it
+  # fails its boot. Rendered as DB_MIGRATION_LOCK_TIMEOUT_SECONDS and read with
+  # NO fallback (ADR-0569, ADR-0837): `yadgar-store` v0.3.0 deleted the 60 it
+  # used to compile in, so this line is now the only place the wait is stated.
+  # Delete it, or null it, and the pod refuses to start naming both the
+  # variable and this key.
+  #
+  # Size it to this installation's slowest migration: two replicas start at
+  # once (D55), one migrates under the lock and the other waits this long.
+  #
+  # THE BOUND IS 1..590, and chart/values.schema.json is its one source:
+  #   - minimum 1, because MariaDB 11.8 answers GET_LOCK with a negative wait
+  #     with NULL at once and with 0 does not wait at all, so the second replica
+  #     would fail every rollout that migrates (measured; `store` refuses both);
+  #   - maximum 590. NOTHING KILLS A WAITING POD: this chart ships no liveness
+  #     or startup probe, and the readiness probe below only withholds traffic.
+  #     What a long wait does reach is the Deployment's default
+  #     progressDeadlineSeconds, 600 (this chart sets none), which marks the
+  #     rollout Progressing=False — Degraded in Argo — while a replica may still
+  #     be legitimately waiting. A pod turns Ready on the first passing probe
+  #     (successThreshold is unset, so 1), so the ramp after boot is about
+  #     initialDelaySeconds 2 + periodSeconds 2 = 4s; 600 - 4 = 596, and 590
+  #     keeps a margin. It is a ceiling, not a target: the migration itself and
+  #     the probe spend the same budget. The Argo sync timeout (25200s) is far
+  #     above it and not binding.
+  migrationLockTimeoutSeconds: 60
+
+  # ── THE ENGINE ITSELF, WHICH THIS CHART CAN NOW CREATE ─────────────────────
+  #
+  # OFF, AND THAT IS NOT A PREFERENCE. `k8s.mariadb.com/v1alpha1` is a CRD-backed
+  # group, so a chart that rendered this object by default would fail to install on
+  # every cluster that has not adopted mariadb-operator — the same reason
+  # `autoscaling.enabled` below defaults false for its ScaledObject. An adopter who
+  # runs the operator sets this true; one who brings their own engine — RDS, Aurora,
+  # Cloud SQL, Azure MySQL — leaves it false and points `host` above at it.
+  #
+  # TURNING IT ON WHILE `yadgarhq/deploy`'s `infra/databases/tag-db.yaml` still
+  # exists puts TWO OWNERS ON ONE OBJECT NAME. Retiring that copy is filed with its
+  # own ordering, and this organisation keeps this toggle false meanwhile.
+  #
+  # THE IDENTITY FIELDS ARE THE KEYS ABOVE, not a second set of their own: the
+  # instance's name is `host`, the database it bootstraps is `name`, its user is
+  # `user`, and the password it mints lands in `passwordSecret`. Two sources for one
+  # fact drift, and the drift shows up as a connection error rather than as a missing
+  # file.
+  create: false
+
+  # THE GROUP-AND-VERSION STRING THE RENDER CHECK NAMES, recorded here beside the
+  # toggle so an operator upgrade that moved the version turns the check red rather
+  # than silently weakening it. Read off mariadb-operator at the version the estate
+  # pins, `ghcr.io/mariadb-operator/mariadb-operator:26.6.0`.
+  # `chart/templates/render-checks.yaml` passes the same string as a literal, because
+  # the suite reads the invocation's arguments off the template;
+  # `test_mariadb.py::test_the_render_check_names_the_group_the_values_file_records`
+  # is the gate that keeps the two one.
+  mariadbOperator:
+    apiVersion: k8s.mariadb.com/v1alpha1
+
+  # ── THE APP ACCOUNT THIS CHART OWNS (yaadgaar #411, ADR-1142) ──────────────
+  #
+  # Rendered only while `create` above AND `createAppAccount` are both true. OFF
+  # BY DEFAULT, even where `create` is on: the parent chart sets `create: true`
+  # and keeps literal registries of every object it renders, so it turns this on
+  # in the PR that updates them, after this chart's pin lands.
+  createAppAccount: false
+  #
+  # What it renders: a MariaDB `User` and `Grant`
+  # for `appUser`, and a PreSync hook Job that creates `appPasswordSecret`
+  # once, when it is absent, and never reads, rotates or overwrites it.
+  # Before the hook, a cluster-scoped ValidatingAdmissionPolicy and binding
+  # (`templates/app-password-policy.yaml`, yaadgaar #566) limit the hook
+  # account to creating that one Secret. They need Kubernetes 1.30 or later
+  # and a deployer allowed to create cluster-scoped admission objects.
+  #
+  # THE POD DOES NOT USE IT YET. `DB_USER` and the mounted Secret stay `user`
+  # and `passwordSecret` until a separate cutover (ADR-1142 rule 9).
+  #
+  # The User's `maxUserConnections` is COMPUTED, never written here:
+  # (max(autoscaling.maxReplicas, replicaCount) + rollingUpdate.maxSurge)
+  #   x maxConnections + 1
+  # The max is taken whatever `autoscaling.enabled` says, so the cap covers the
+  # KEDA ceiling before autoscaling is on. A percentage `maxSurge` is rounded
+  # up against that replica count, as Kubernetes rounds it; an absent one is
+  # Kubernetes' own 25%. `templates/render-checks.yaml` refuses a result above
+  # `engineMaxConnections - engineOperatorReserve`.
+  #
+  # MUST DIFFER FROM `user`, `passwordSecret` and `instance.rootPasswordSecret`;
+  # a render check refuses each equality, and an empty value.
+  appUser: tag_app
+  appPasswordSecret: tag-db-app-password
+  appPasswordJob:
+    # curl and a shell, not kubectl: a `kubectl` image is distroless and
+    # cannot run the create-if-absent script, and the API is REST. The same
+    # image, at the same manifest-list digest, as `yadgarhq/platform`'s
+    # `bootstrap.image`. PINNED BY DIGEST: this Job mints a credential. The
+    # Job runs it as UID/GID 100 and needs `sh`, `curl`, `head`, `base64`,
+    # `tr` and `wc`. A value so a mirrored registry can move it.
+    # curlimages/curl:8.16.0
+    image: curlimages/curl@sha256:463eaf6072688fe96ac64fa623fe73e1dbe25d8ad6c34404a669ad3ce1f104b6
+
+  # THE ENGINE-SIDE KNOBS. Each is rendered into the MariaDB object, and
+  # `test_mariadb.py` asserts that each one reaches it — a knob offered here that the
+  # template dropped is ADR-0569's defect exactly: a value somebody can see that is
+  # not the value that applies.
+  instance:
+    # 11.8 OR NEWER IS REQUIRED, not preferred: the boot capability probe runs
+    # VEC_DISTANCE_EUCLIDEAN over VEC_FromText and fails the pod when the engine
+    # cannot answer it. An older image starts and then refuses to serve, which is the
+    # loud failure — but pinning avoids it entirely.
+    image: mariadb:11.8.8
+
+    # ONE replica. More than one MariaDB replica means Galera, which is a different
+    # topology with its own failure modes. The two-replica invariant in this estate
+    # is about the SERVICES rather than the engine: it exists so client-side
+    # balancing and the migration race are reachable, and this module's own
+    # `replicaCount` exercises both against one engine.
+    replicas: 1
+
+    tls:
+      # WRITTEN OUT THOUGH IT IS ALREADY THE OPERATOR'S DEFAULT. This engine served
+      # TLS for a long time before anything said so, and the silence is what hid that
+      # it was not ENFORCING it. A file that states its posture cannot be misread by
+      # the next reader who greps for `tls:` and finds nothing.
+      enabled: true
+      # `required: true` IS THE LINE THAT CHANGES BEHAVIOUR. It sets
+      # `require_secure_transport = ON`, so an unencrypted connection over TCP is
+      # REFUSED rather than accepted. Nothing here loses by it: `sslMode` above
+      # defaults to `required`, so this module already negotiates TLS. THE HEALTH
+      # PROBES ARE UNAFFECTED — `require_secure_transport` exempts unix-socket
+      # connections and the operator's probes carry no `-h`. The same exemption means
+      # `kubectl exec` into the engine pod is NOT a test of this control.
+      required: true
+
+    storage:
+      size: 1Gi
+      # EMPTY IS THE SHIPPED DEFAULT AND IT MEANS "the target cluster's default
+      # class", not "a missing value". An empty string renders NO `storageClassName`
+      # field at all, so the cluster's own default StorageClass binds the volume.
+      #
+      # IT USED TO SAY `standard`, AND THAT WAS THE TRAP. `standard` is kind's
+      # bundled local-path-provisioner and exists on no other cluster: an adopter
+      # installing this chart elsewhere got a PVC that sat `Pending` for ever, a pod
+      # that never scheduled, and nothing that refused — the silent shape.
+      #
+      # NAME YOUR OWN CLASS HERE IF YOU WANT ONE, and name it explicitly if the
+      # instance already exists: `storageClassName` is IMMUTABLE on a live MariaDB,
+      # so a render that dropped a class a live object carries has the webhook refuse
+      # the update.
+      className: ""
+
+    # THE SECRET THE OPERATOR MINTS THE ROOT PASSWORD INTO, and it is not the one the
+    # pod mounts — that is `passwordSecret` above. Nothing in this estate reads this
+    # one from a pod; it exists so the credential is created in-cluster and never
+    # passes through a commit (ADR-0517).
+    rootPasswordSecret: tag-db-mariadb-root
+
+    # Development sizing. The ceiling on the reference machine is the NUMBER of
+    # database instances, which is why each one is kept small.
+    resources:
+      requests:
+        cpu: 100m
+        memory: 256Mi
+      limits:
+        memory: 768Mi
+
+# THE OTHER TRANSPORT THIS POD HAS, and the one `database.sslMode` says nothing
+# about. `sslMode` decides how this pod reaches its ENGINE; this decides what
+# `tag` gets when it reaches this pod. That hop carries every tag and
+# every scope, and on a flat pod network it is readable by anyone on the network.
+#
+# PATHS AND A FLAG, NEVER AN ISSUER-SPECIFIC RESOURCE (D80). The chart names a
+# Secret and the keys inside it, and the binary is handed two file paths. In the
+# reference deployment cert-manager writes that Secret; on EKS a Secret assembled
+# by hand produces something neither the chart nor the binary can tell apart.
+# Nothing here requires a CRD, an issuer or a mesh.
+tls:
+  # NO DEFAULT HERE ANY MORE (ADR-0845, C-DB1). `tls.enabled` used to ship
+  # `false`, and the binary's own compiled-in default agreed with it; ADR-0845
+  # deleted that default from the binary, so a chart default would be the one
+  # compiled-in default this knob has left — invisible at the point of use and
+  # wrong the day somebody relies on it. `chart/values.schema.json` marks the
+  # key `required`, so an adopter who omits it meets a render-time refusal
+  # naming `tls.enabled` rather than a pod that silently serves cleartext.
+  # `chart/ci/values.yaml` sets it `true` so every shared gate that lints or
+  # renders this chart offline still has a value to coalesce.
+  #
+  # `tls.clientAuth` HAS NO DEFAULT EITHER (B-U5, ADR-0854): "off", "optional"
+  # or "required", quoted, rendered as LISTEN_TLS_CLIENT_AUTH whether or not
+  # TLS is on. `optional` and `required` verify a caller's certificate against
+  # `tls.clientCaSecret` / `tls.clientCaSecretKey` and need `tls.enabled: true`.
+  #
+  # THE CUT-OVER ITSELF IS STILL A SEPARATE, REVERTIBLE CHOICE. `tag` can
+  # already dial this pod over TLS and does not by default, so turning this on
+  # alone breaks the hop rather than securing it: the two flags move together,
+  # once certificates exist. The same discipline the attestation cut-over used.
+  #
+  # THERE IS NO SILENT MIDDLE STATE. `true` with a certificate that is missing,
+  # undecodable, or not the partner of its key fails at boot naming the file.
+  # The process NEVER opens a plaintext listener because TLS configuration
+  # failed. `false` with a certificate still configured is the reverted state,
+  # and tag-db logs a warning saying it is listening in cleartext, so nobody
+  # has to infer it.
+  #
+  # The Secret holding this module's OWN certificate and its private key.
+  #
+  # A `kubernetes.io/tls` Secret is what an issuer writes, and it carries
+  # `tls.crt`, `tls.key` and usually `ca.crt` together. The CALLER mounts only
+  # the `ca.crt` out of this same Secret — that is what `tag`'s
+  # `tagDb.tls.caSecret` names — while this pod mounts the certificate and the
+  # key. One object, read differently by each side of the hop.
+  #
+  # AN EMPTY VALUE IS A LEGITIMATE DEPLOYMENT RATHER THAN A MISSING ONE. It is
+  # what every deployment looks like until the cut-over, and an adopter writing
+  # `tls.enabled: false` is what makes it legitimate. The requirement is
+  # CONDITIONAL — the template asks for this only when the flag is set —
+  # because a chart that demanded a Secret nobody has issued yet would fail to
+  # install on a cluster running perfectly well without one. The same D80
+  # argument that turned the KEDA ScaledObject off by default.
+  #
+  # NOT A PEM PASTED INTO THIS FILE, and the reason is stronger than it is for a
+  # CA bundle: this Secret holds a PRIVATE KEY. It also rotates, and a copy in
+  # git is correct only until the rotation nobody remembered to follow.
+  certSecret: tag-db-tls
+  # The keys inside that Secret holding the certificate and the private key.
+  # They are mounted as `tls.crt` and `tls.key`.
+  #
+  # Named rather than assumed: those are what a `kubernetes.io/tls` Secret uses,
+  # and a Secret assembled by hand for a deployment cert-manager does not run in
+  # is free to call them something else.
+  certSecretKey: tls.crt
+  keySecretKey: tls.key
+
+# THE LISTENER'S PROTOCOL LIMITS (ADR-1006, yaadgaar #218). Chart values with
+# defaults, not constants: a limit belongs where an operator can change it.
+# `yadgar-lifecycle` takes all four as parameters and has NO default of its own
+# (ADR-0569, ADR-0705): the binary refuses to boot when one is absent, not a
+# whole number or outside the range below, naming the variable and the key.
+# `chart/values.schema.json` carries the same ranges, and
+# `templates/render-checks.yaml` refuses a keepalive timeout that is not below
+# its interval, which no schema can express. `tests/chart_server_limits.rs`
+# pins every number here against the library's own range constants.
+server:
+  limits:
+    # HTTP/2 streams one connection may have open at once. Rendered as
+    # LISTEN_MAX_CONCURRENT_STREAMS. Range 1..10000.
+    maxConcurrentStreams: 256
+    # Seconds between HTTP/2 keepalive PINGs on an idle connection. Rendered as
+    # LISTEN_KEEPALIVE_INTERVAL_SECS. Range 1..3600.
+    keepaliveIntervalSeconds: 30
+    # Seconds to wait for a PING's answer before dropping the connection.
+    # Rendered as LISTEN_KEEPALIVE_TIMEOUT_SECS. Range 1..600, and STRICTLY
+    # BELOW `keepaliveIntervalSeconds`.
+    keepaliveTimeoutSeconds: 10
+    # Largest HTTP/2 header list a request may carry, in bytes. Rendered as
+    # LISTEN_MAX_HEADER_LIST_BYTES. Range 1024..1048576.
+    maxHeaderListBytes: 16384
+    # Seconds a connection lives before the server sends GOAWAY (30 min).
+    # Rendered as LISTEN_MAX_CONNECTION_AGE_SECS. Range 1..86400.
+    # yadgar-lifecycle reads it from v0.4.0; older releases ignore it.
+    maxConnectionAgeSeconds: 1800
+
+# D68: scale on CONCURRENCY, not CPU. A -db waits on MariaDB and a logic service
+# waits on its -db, so both saturate at low CPU — a CPU-driven HPA stays quiet
+# exactly when the system is in trouble.
+#
+# The signal is call RATE per replica, read from D67's metrics. Rate rather than
+# a gauge because nothing tracks in-flight requests yet: rate is what the
+# instrumentation actually exposes today, and pretending otherwise would give a
+# scaler that reads nothing. Stated here rather than silently substituted.
+#
+# OFF BY DEFAULT, and that is D80 rather than a change of mind about scaling. A
+# ScaledObject is `keda.sh/v1alpha1`, so a chart that emits one by default fails
+# to install on any cluster that has not adopted KEDA — a module chart may not
+# require a CRD the adopter did not choose. The reference deployment installs
+# KEDA and turns this on in its own values; everyone else gets `replicaCount`
+# replicas and a chart that applies cleanly.
+autoscaling:
+  enabled: false
+
+  # THE GROUP-AND-VERSION STRING THE RENDER CHECK NAMES, recorded here beside the
+  # toggle so an operator upgrade that moved the version turns the check red rather
+  # than silently weakening it. Read off KEDA as the estate pins it.
+  # `chart/templates/render-checks.yaml` passes the same string as a literal, because
+  # the suite reads the invocation's arguments off the template;
+  # `test_render_checks.py::test_every_declared_check_names_the_group_the_values_file_records`
+  # is the gate that keeps the two one.
+  kedaOperator:
+    apiVersion: keda.sh/v1alpha1
+
+  minReplicas: 2
+  # At least two, always (D55) — the floor is a correctness property, not a
+  # tuning knob: one replica makes a class of defect unreachable.
+  maxReplicas: 6
+  # Calls per second per replica before adding one.
+  threshold: "10"
+  prometheusAddress: http://prometheus-server.observability.svc.cluster.local
+
+# ADR-0523's ROTATION WATCHER: how often this pod re-hashes the files it read at
+# boot, and how long it waits before exiting on a change.
+#
+# THE WATCHER RUNS ON EVERY INSTALL, not only a TLS one. The watch set holds the
+# serving certificate and its key when `tls.enabled` is true, and it ALWAYS holds
+# the database password and the engine CA when one is named — files this process
+# reads once and then keeps using for the life of the pod. ADR-0523's rule is
+# about provenance rather than payload.
+
+# HOW LONG THIS POD STAYS ROUTABLE AFTER DELETION BEGINS (ledger 690). Kubelet
+# runs this sleep BEFORE it sends SIGTERM, so it buys the EndpointSlice removal
+# time to reach whatever routes here. It is spent INSIDE
+# `terminationGracePeriodSeconds` below, never added to it. The number `0`
+# renders no `lifecycle` block at all; the string "0" is refused (yaadgaar 639).
+# The reasoning, and why an `exec` of /bin/sleep is
+# not an option on a distroless image, is in `templates/deployment.yaml`.
+preStopSleepSeconds: 5
+
+# THE WHOLE BUDGET FOR A POD'S DEATH: the sleep above, then SIGTERM, then the
+# drain, then SIGKILL. 35 = 5 (sleep) + 25 (`yadgar_lifecycle::DRAIN_BUDGET`) +
+# 5 (the slack that constant's docstring reserves to log and exit). Kubelet
+# runs preStop before sending SIGTERM, so the sleep and the drain share one
+# clock. Lowering this below 30 (DRAIN_BUDGET + that slack, both owned by
+# lifecycle/src/drain.rs) breaks that crate's floor, not this chart's. The
+# number `0` renders nothing and returns the field to kubelet's 30s default.
+# The string "0" (`--set-string`) is refused: it would render an immediate
+# SIGKILL (yaadgaar 639).
+terminationGracePeriodSeconds: 35
+
+# THE ROLL. `maxUnavailable: 0` is the guarantee and `maxSurge: 1` is what pays
+# for it. Both are written out because the inherited default is 25% of the LIVE
+# replica count: 0/1 at two replicas, which is what this already does, but 1/2
+# once KEDA scales to `autoscaling.maxReplicas` — a capacity dip nobody chose.
+# `rollingUpdate: {}` returns the field to that default.
+rollingUpdate:
+  maxUnavailable: 0
+  maxSurge: 1
+
+# SPREAD THE REPLICAS OVER NODES, BUT NEVER AT THE COST OF A ROLL (ledger 691).
+# `ScheduleAnyway` is load-bearing rather than timid: `maxSurge: 1` above
+# briefly puts three pods on the reference cluster's two schedulable nodes, and
+# `DoNotSchedule` at `maxSkew: 1` would leave the surge pod Pending and hang the
+# rollout with no error. The `labelSelector` is deliberately NOT here — the
+# template writes `app: <chart name>` itself, because a selector that matches
+# nothing is a field that fails silently for the life of the chart. Set
+# `enabled: false` to render no constraint at all.
+topologySpread:
+  enabled: true
+  maxSkew: 1
+  topologyKey: kubernetes.io/hostname
+  whenUnsatisfiable: ScheduleAnyway
+
+networkPolicy:
+  enabled: false
+  clients: [tag]
+  scrapeFrom: {}

@@ -1,0 +1,757 @@
+{{/*
+EVERY RENDER CHECK THIS CHART DECLARES, IN ONE FILE, AND THE FILE RENDERS NOTHING.
+
+ONE CHECK PER OPERATOR, NOT ONE PER KIND. Each toggle below renders one kind today,
+so the two counts happen to be equal here — they are not the same rule, and the
+number this chart asserts is the number of CHECKS.
+`scripts/tests/test_render_checks.py` counts the checks DECLARED here and asserts
+that number, so a check deleted from this file reddens the suite on the count rather
+than letting it quietly exercise one fewer.
+
+EACH CHECK SITS BEHIND ITS OWN TOGGLE, AND THE TOGGLES ARE NOT OR-ED TOGETHER. An
+adopter who creates the database and does not autoscale is refused for
+mariadb-operator alone, and never for KEDA. `yadgarhq/platform` OR-s three toggles
+into one check because all three render objects from the SAME group; these two
+render objects from two groups that two different operators provide, so they are two
+checks.
+
+THE FILENAME DOES NOT BEGIN WITH AN UNDERSCORE, AND THAT IS LOAD-BEARING. helm
+treats `templates/_*` as partials and never renders them, so a `fail` that lived
+only in `_require_api.tpl` would never fire. The definition is a partial; the CALL
+has to sit in a rendered template. Do not tidy the two into one file.
+
+THE GROUP IS THE OPERATOR'S OWN, and here that needs no argument the way Envoy
+Gateway's did in `yadgarhq/platform`: `k8s.mariadb.com/v1alpha1` is registered by
+mariadb-operator and by nothing else, so there is no sibling specification a check
+could name by mistake. The string is a LITERAL here because
+`scripts/tests/test_render_checks.py` reads these arguments off the template to
+count and exercise the checks; it is RECORDED a second time in `values.yaml` under
+`database.mariadbOperator.apiVersion`, beside the toggle, and the gate that keeps
+the two one is
+`test_mariadb.py::test_the_render_check_names_the_group_the_values_file_records`.
+
+THE TOGGLE IS OPT-IN, which is what makes this check legal at all. A render check
+may only ever sit behind a default-false toggle: `Has` is false for every CRD-backed
+group with no cluster, so a check reachable at the defaults would refuse every
+offline render in the estate.
+*/}}
+{{/*
+THE SHAPE OF `database.create`, REFUSED BEFORE ANY TOGGLE READS IT.
+
+DECLARED FIRST IN THIS FILE, AND THAT IS THE POINT. Everything below this block, and
+`templates/mariadb.yaml` beside it, gates on `{{ if .Values.database.create }}` — a
+BARE TRUTHINESS TEST, which is FAIL-OPEN on a string. Measured on helm 3.20.2 and
+4.3.0, identically, over ten writable shapes:
+
+  false, 0, null, {}, []   render no MariaDB
+  true                     renders one
+  "false", "no", "true", 1 render one
+
+So `database.create: "false"` — which reads as OFF to any human, and is what a
+`--set-string`, a templated overlay or a quoted values file produces — CREATES A
+DATABASE ENGINE. `{}` additionally draws a coalesce warning on both helm lines and
+still resolves falsy, so the two shapes an adopter is most likely to write are the
+two that say least about what they did.
+
+ADR-0797 IS THE GOVERNING RULE: a values key a helm condition reads, and that some
+chart in the tree DECLARES, is validated with `kindIs "bool"` ON THE RAW VALUE. Not
+`hasKey` alone — `{}` is present and is not a toggle. Not `kindIs "map"` — that is
+ADR-0794's rule for a key whose value is a BLOCK, and this one's value is a bool.
+Never on the result of a `default`: sprig's `default` substitutes on an EMPTY value,
+so `false`, `0`, `""` and `[]` all collapse into the default and the kind test then
+covers exactly the non-empty scalars.
+
+`hasKey` COMES FIRST BECAUSE `kindOf` CANNOT TELL A DELETED KEY FROM AN ABSENT ONE —
+it answers `invalid` for both. The distinction is load-bearing here, and it is
+MEASURED rather than assumed: helm DELETES a null-valued key when some chart in the
+tree declares it, and restores no default. This chart's own `values.yaml` declares
+`database.create: false`, so a values file that OMITS the key gets that default back
+and `hasKey` is true. `hasKey` is false only when a values file wrote `create:` with
+NO VALUE and helm deleted it — the one shape where the chart's default does not
+apply and nothing warns. THAT is why an absent key REFUSES here rather than
+defaulting false: the absence is not an adopter leaving the key alone, it is an
+adopter having written something helm threw away.
+
+THE REFUSAL TEXT MAY NOT QUOTE THE RAISE TEXT IT REPLACES (ADR-0794). A refusal and
+a raise both exit 1, so the only thing that tells them apart is the message — and a
+refusal that quotes one of go/template's own error markers makes an assertion of the
+form "the raise marker is not in this message" false-green for ever.
+`scripts/tests/test_render_checks.py::test_the_shape_refusal_does_not_quote_a_raise`
+holds the banned markers, in one place, and reads this whole file for them; the
+eleven-shape table beside it is the gate on this block.
+*/}}
+{{- if not (hasKey .Values "database") }}
+{{- fail (join "" (list
+      "tag-db: `database` is absent from the values, so `database.create` cannot be read. "
+      "Helm deletes a null-valued key that a chart in the tree declares, and restores no "
+      "default, so a values file writing `database:` with no value leaves this chart with "
+      "nothing under it. Write the keys you mean, or omit `database` entirely and this "
+      "chart's own defaults apply.")) }}
+{{- end }}
+{{- if not (hasKey .Values.database "create") }}
+{{- fail (join "" (list
+      "tag-db: `database.create` is absent. This chart's `values.yaml` declares it false, so "
+      "it is missing only when a values file wrote `create:` with NO VALUE — helm deletes a "
+      "null-valued key a chart declares and restores no default. Write `database.create: "
+      "false` to leave the MariaDB instance uncreated, or `true` to create it.")) }}
+{{- end }}
+{{- if not (kindIs "bool" .Values.database.create) }}
+{{- fail (printf (join "" (list
+      "tag-db: `database.create` must be true or false and is %s (%s). A string, number, map "
+      "or list here is not a toggle: the template gates on bare truthiness, so \"false\", "
+      "\"no\", \"true\" and 1 all CREATE a MariaDB instance while {}, 0 and [] do not, and "
+      "nothing tells you which one you wrote. Write the bare word `true` or `false`."))
+      (kindOf .Values.database.create) (toJson .Values.database.create)) }}
+{{- end }}
+{{- if .Values.database.create }}
+{{- /*
+THE HOST MUST BE A DNS-1035 LABEL OF AT MOST 52 CHARACTERS WHILE `database.create` IS
+TRUE (yaadgaar 385). `templates/mariadb.yaml` names the MariaDB object from
+`database.host`, and `templates/deployment.yaml` hands the pod the same key, so a
+values edit moves both sides and no contract check can see the mismatch. An external
+endpoint such as an RDS host name is a dotted name: it renders an object that is
+invalid as a name or, worse, a second empty engine beside the real one.
+WHY DNS-1035: mariadb-operator v26.6.0 (the version `yadgarhq/platform` vendors) names
+a Service after the CR (`internal/controller/mariadb_controller.go:639`
+`reconcileDefaultService`, key `client.ObjectKeyFromObject(mariadb)`), and a Service
+name must start with a letter.
+WHY 52: the same controller names the StatefulSet after the CR (`:418`, `:431`).
+Kubernetes (v1.36.1, the kind cluster's version) labels each of its pods
+`controller-revision-hash: <statefulset>-<hash>` (`pkg/controller/history/
+controller_history.go:100`, `:127`; `pkg/controller/statefulset/
+stateful_set_utils.go:505`), the hash is an encoded uint32 of up to 10 characters
+(`controller_history.go:145`), and a label value is at most 63: 63 - 11 = 52. The
+operator's own suffixes on this CR's shape are shorter: `-internal` (headless Service,
+`api/v1alpha1/mariadb_keys.go:203`) gives 54. `-secondary`, `-primary`, `-metrics`,
+`-maxscale`, `-pb-*`, `-recovery`, `-bootstrap-staging` and `-restore` name objects
+for replication, metrics, MaxScale, physical backup, Galera and restore, none of
+which this template enables; `-pb-scaleout` (51) would bind if it ever did.
+*/ -}}
+{{- $host := .Values.database.host }}
+{{- if not (and (kindIs "string" $host) (le (len $host) 52) (regexMatch "^[a-z]([-a-z0-9]*[a-z0-9])?$" $host)) }}
+{{- fail (printf (join "" (list
+      "tag-db: `database.create` is true, so the chart creates the MariaDB instance and names "
+      "it from `database.host`, which must then be one DNS-1035 label (lowercase letters, "
+      "digits and `-`, starting with a letter, at most 52 characters, no dots) and is %s. To use an external "
+      "database such as RDS or Cloud SQL, set `database.create: false` and keep the "
+      "endpoint in `database.host`."))
+      (toJson $host)) }}
+{{- end }}
+{{- include "tag-db.require-api" (dict
+      "context" $
+      "apiVersion" "k8s.mariadb.com/v1alpha1"
+      "operator" "mariadb-operator"
+      "toggle" "database.create") }}
+{{- end }}
+
+{{/*
+KEDA, BEHIND THE TOGGLE THAT RENDERS THE ScaledObject.
+
+`autoscaling.enabled` renders `templates/scaledobject.yaml`, whose one kind is
+`keda.sh/v1alpha1/ScaledObject`. Without this check an adopter who turns autoscaling
+on against a cluster with no KEDA renders cleanly and then fails at apply with `no
+matches for kind ScaledObject`, half-way through an install — the pod and the Service
+applied, the autoscaler absent, and the message naming a kind rather than the
+operator to install.
+
+THE GROUP IS THE OPERATOR'S OWN. `keda.sh/v1alpha1` is registered by KEDA and by
+nothing else, so there is no sibling specification this could name by mistake — the
+argument `yadgarhq/platform`'s Envoy Gateway check has to make, and which does not
+arise here. `ScaledObject` is the only kind of that group this chart renders; KEDA
+serves five more, and a chart that later renders one of them is covered by this same
+check, because the rule is one check per OPERATOR.
+
+NO GATEWAY API CHECK IS ADDED BESIDE IT, and that is a decision rather than an
+omission. This chart renders no Gateway API object at all, and the estate's
+`gateway.enabled` is the one toggle that defaults TRUE — a render check behind a
+default-true toggle refuses every offline render in the estate, which is the exact
+failure the opt-in rule below exists to prevent.
+
+THE STRING IS A LITERAL HERE AND IS RECORDED IN `values.yaml` UNDER
+`autoscaling.kedaOperator.apiVersion`, read off KEDA as the estate pins it. It has to
+be a literal because `scripts/tests/test_render_checks.py` reads these arguments off
+the template to count and exercise the checks; the gate that keeps the two one is
+`test_every_declared_check_names_the_group_the_values_file_records`.
+
+THE TOGGLE IS OPT-IN, which is what makes this check legal at all. `autoscaling.enabled`
+defaults false, for the same reason `database.create` does.
+*/}}
+{{/*
+THE SHAPE OF `autoscaling.enabled`, REFUSED BEFORE THE KEDA CHECK CAN READ IT (ledger
+1135, ADR-0850).
+
+`templates/scaledobject.yaml` gates on `{{ if .Values.autoscaling.enabled }}` — a BARE
+TRUTHINESS TEST, which is FAIL-OPEN on a string exactly like `database.create` above:
+`autoscaling.enabled: "false"` reads as OFF to any human and renders a ScaledObject.
+ADR-0850 amends ADR-0797's scope from dependency-condition keys to every boolean
+toggle a template reads, so this toggle gets the same two-part guard: `hasKey` before
+`kindIs`, because `kindOf` answers `invalid` for a deleted key and for an absent one
+alike and cannot tell them apart.
+
+`autoscaling` ITSELF IS GUARDED FIRST, AND THAT ARM IS ADR-0794's IDIOM — `hasKey`
+then `kindIs "map"` on the raw value — because `minReplicas`, `maxReplicas`,
+`threshold` and `prometheusAddress` all live under it too: a non-map `autoscaling`
+(`autoscaling: "x"`) is refused by name here rather than raising a bare Go template
+error the first place something under it is read.
+
+ADR-0850'S OTHER HALF LIVES IN `templates/scaledobject.yaml`, NOT HERE. Helm renders
+that template before this one, so a `fail` here cannot pre-empt a raise `.Values.
+autoscaling.enabled` throws there first when `autoscaling` is not a map. That template
+carries its own `kindIs "map"` guard on the same read for that reason — the refusal
+below is reached only once that guard has already kept the read safe.
+*/}}
+{{- if not (hasKey .Values "autoscaling") }}
+{{- fail (join "" (list
+      "tag-db: `autoscaling` is absent from the values, so `autoscaling.enabled` cannot "
+      "be read. Helm deletes a null-valued key that a chart in the tree declares, and "
+      "restores no default, so a values file writing `autoscaling:` with no value leaves "
+      "this chart with nothing under it. Write the keys you mean, or omit `autoscaling` "
+      "entirely and this chart's own defaults apply.")) }}
+{{- end }}
+{{- if not (kindIs "map" .Values.autoscaling) }}
+{{- fail (printf (join "" (list
+      "tag-db: `autoscaling` must be a map and is %s (%s). `enabled`, `minReplicas`, "
+      "`maxReplicas`, `threshold` and `prometheusAddress` all live under it, so a "
+      "string, number or list here cannot be read. Write the block this chart's "
+      "`values.yaml` declares."))
+      (kindOf .Values.autoscaling) (toJson .Values.autoscaling)) }}
+{{- end }}
+{{- if not (hasKey .Values.autoscaling "enabled") }}
+{{- fail (join "" (list
+      "tag-db: `autoscaling.enabled` is absent. This chart's `values.yaml` declares it "
+      "false, so it is missing only when a values file wrote `enabled:` with NO VALUE — "
+      "helm deletes a null-valued key a chart declares and restores no default. Write "
+      "`autoscaling.enabled: false` to leave autoscaling off, or `true` to turn it on.")) }}
+{{- end }}
+{{- if not (kindIs "bool" .Values.autoscaling.enabled) }}
+{{- fail (printf (join "" (list
+      "tag-db: `autoscaling.enabled` must be true or false and is %s (%s). A string, "
+      "number, map or list here is not a toggle: the template gates on bare truthiness, "
+      "so \"false\", \"no\", \"true\" and 1 all TURN AUTOSCALING ON while {}, 0 and [] do "
+      "not, and nothing tells you which one you wrote. Write the bare word `true` or "
+      "`false`."))
+      (kindOf .Values.autoscaling.enabled) (toJson .Values.autoscaling.enabled)) }}
+{{- end }}
+{{- if .Values.autoscaling.enabled }}
+{{- include "tag-db.require-api" (dict
+      "context" $
+      "apiVersion" "keda.sh/v1alpha1"
+      "operator" "KEDA"
+      "toggle" "autoscaling.enabled") }}
+{{- end }}
+
+{{/*
+THE SHAPE OF `tls.enabled`, REFUSED BEFORE `templates/deployment.yaml` CAN RENDER
+IT (ADR-0845, C-DB1).
+
+`templates/deployment.yaml` now renders `LISTEN_TLS_ENABLED` UNCONDITIONALLY —
+ADR-0845 deleted the binary's compiled-in default, so the chart can no longer skip
+the variable when TLS is "off"; it must always say which one it means, as
+`ternary "1" "0" .Values.tls.enabled`. A BARE `.Values.tls.enabled` read is
+FAIL-OPEN on a string exactly as `autoscaling.enabled` and `database.create`
+above: `tls.enabled: "false"` reads as off to any human, and under Go template
+truthiness a non-empty string is truthy, so `ternary` would hand the pod
+LISTEN_TLS_ENABLED="1" for a value every reader believes turned TLS off. ADR-0850
+is the same two-part guard every other toggle here carries: `hasKey` before
+`kindIs`, because `kindOf` answers `invalid` for a deleted key and for an absent
+one alike and cannot tell them apart.
+
+`tls` ITSELF IS GUARDED FIRST, the same `hasKey` then `kindIs "map"` idiom as
+`autoscaling`: `certSecret`, `certSecretKey`, `keySecretKey`, `clientAuth`,
+`clientCaSecret` and `clientCaSecretKey` all live under it too.
+
+`templates/deployment.yaml` CARRIES ITS OWN `kindIs "map"` GUARD on the same
+read, the same defence `templates/scaledobject.yaml` carries for
+`autoscaling.enabled` — the refusal below is reached only once that guard has
+already kept the read safe, whichever of the two templates helm reaches first.
+
+UNLIKE `database.create` AND `autoscaling.enabled`, THIS GUARD HAS NO TRAILING
+`include "tag-db.require-api"`: TLS needs no CRD-backed operator at render
+time, only a Secret, so there is no API-availability check to chain after the
+shape is proved sound.
+*/}}
+{{- if not (hasKey .Values "tls") }}
+{{- fail (join "" (list
+      "tag-db: `tls` is absent from the values, so `tls.enabled` cannot be read. "
+      "Helm deletes a null-valued key that a chart in the tree declares, and "
+      "restores no default, so a values file writing `tls:` with no value leaves "
+      "this chart with nothing under it. Write the keys you mean: `tls.enabled` "
+      "has no default (ADR-0845) and must be `true` or `false`.")) }}
+{{- end }}
+{{- if not (kindIs "map" .Values.tls) }}
+{{- fail (printf (join "" (list
+      "tag-db: `tls` must be a map and is %s (%s). `enabled`, `certSecret`, "
+      "`certSecretKey` and `keySecretKey` all live under it, so a string, number "
+      "or list here cannot be read. Write the block this chart's `values.yaml` "
+      "declares."))
+      (kindOf .Values.tls) (toJson .Values.tls)) }}
+{{- end }}
+{{- if not (hasKey .Values.tls "enabled") }}
+{{- fail (join "" (list
+      "tag-db: `tls.enabled` is absent. ADR-0845 gives this knob no compiled-in "
+      "default: an absent or nulled value is a choice this chart cannot make for "
+      "an adopter. Write `tls.enabled: true` to serve this listener over TLS, or "
+      "`false` to leave it in cleartext.")) }}
+{{- end }}
+{{- if not (kindIs "bool" .Values.tls.enabled) }}
+{{- fail (printf (join "" (list
+      "tag-db: `tls.enabled` must be true or false and is %s (%s). A string, "
+      "number, map or list here is not a toggle: the chart renders "
+      "LISTEN_TLS_ENABLED from it unconditionally, so a quoted or typed value is "
+      "misread rather than refused until the pod either fails to boot or serves "
+      "the wrong transport. Write the bare word `true` or `false`."))
+      (kindOf .Values.tls.enabled) (toJson .Values.tls.enabled)) }}
+{{- end }}
+
+{{/*
+B-U5 CONTRACT: `tls.clientAuth` IS REQUIRED (ADR-0854, X-ADR-1, K-1 guard shape).
+
+THE BINARY READS LISTEN_TLS_CLIENT_AUTH NOW, through
+`yadgar_lifecycle::serve_tls`, and refuses to boot without it WHETHER OR NOT TLS
+IS ON — deleting the variable is a boot refusal, never a way to turn
+verification off. So the chart has no default for the value that renders it:
+an absent key is refused here, by name, rather than rendering a pod that
+crashloops. `chart/values.schema.json` also lists the key under `required`,
+which refuses an ABSENT key first on this chart (K-3); the `hasKey` arm below
+holds for a values source that schema does not see first. The key carries no
+`enum` and no `type` (ruling R1, ADR-0847), so a bare `off`, a non-string and
+an unknown mode reach the sentences below.
+
+THE B-U5E EXPAND'S "not enforced" REFUSAL OF `optional` AND `required`
+IS LIFTED (K-8 step 3): the binary verifies a caller's certificate against
+LISTEN_TLS_CLIENT_CA_FILE in both modes. Two refusals take its place, each the
+render-time twin of a boot refusal the binary would otherwise raise in a
+crashloop: a verifying mode on a cleartext listener (`ClientAuthWithoutTls`),
+and a verifying mode with no `tls.clientCaSecret` to verify against
+(`NoClientCaFile`).
+
+THE STRING GUARD COMES FIRST, BEFORE ANY `eq`, and is load-bearing rather than
+cosmetic: YAML 1.1 reads a bare, unquoted `off` as the boolean `false`
+(`clientAuth: off` parses to `false`, not the string `"off"`), and `eq false
+"optional"` is a Go template TYPE ERROR — "incompatible types for comparison" —
+raised as a bare raise rather than refused by name. `kindIs "string"` catches
+that shape before any `eq` is reached, naming the mistake an adopter who wrote
+the unquoted word actually made.
+
+THE WHOLE BLOCK IS NESTED UNDER `kindIs "map"`: `helm lint` logs a `fail` as
+INFO and keeps evaluating, so the `tls`-not-a-map arm above does not stop a
+`hasKey` on a string from raising here.
+*/}}
+{{- if kindIs "map" .Values.tls }}
+{{- if not (hasKey .Values.tls "clientAuth") }}
+{{- fail (join "" (list
+      "tag-db: `tls.clientAuth` is absent. It renders LISTEN_TLS_CLIENT_AUTH, "
+      "which this binary reads with no default (ADR-0854) and refuses to boot "
+      "without, whether or not TLS is on. Write the keys you mean: "
+      "`tls.clientAuth` has no default and must be \"off\", \"optional\" or "
+      "\"required\" — quoted, because YAML reads a bare off as false.")) }}
+{{- end }}
+{{- if not (kindIs "string" .Values.tls.clientAuth) }}
+{{- fail (printf (join "" (list
+      "tag-db: `tls.clientAuth` must be a quoted string (\"off\", \"optional\" or "
+      "\"required\") and is %s (%s). YAML reads a bare `off` as false: write "
+      "`clientAuth: \"off\"`."))
+      (kindOf .Values.tls.clientAuth) (toJson .Values.tls.clientAuth)) }}
+{{- end }}
+{{- if kindIs "string" .Values.tls.clientAuth }}
+{{- if not (has .Values.tls.clientAuth (list "off" "optional" "required")) }}
+{{- fail (printf (join "" (list
+      "tag-db: `tls.clientAuth` must be `off`, `optional` or `required` "
+      "(ADR-0854) and is %s. `off` verifies no caller; `optional` verifies a "
+      "presented certificate; `required` refuses a caller without one."))
+      (toJson .Values.tls.clientAuth)) }}
+{{- end }}
+{{- if ne .Values.tls.clientAuth "off" }}
+{{- if not .Values.tls.enabled }}
+{{- fail (printf (join "" (list
+      "tag-db: `tls.clientAuth: %s` "
+      "verifies client certificates, so `tls.enabled` must be true: "
+      "a cleartext listener cannot verify one, and the binary "
+      "refuses to boot on that pair (ADR-0854). Set `tls.enabled: true`, or "
+      "`tls.clientAuth: \"off\"`."))
+      .Values.tls.clientAuth) }}
+{{- end }}
+{{- if not .Values.tls.clientCaSecret }}
+{{- fail (printf (join "" (list
+      "tag-db: `tls.clientAuth: %s` "
+      "verifies client certificates against `tls.clientCaSecret`, "
+      "which names no Secret. Without it the chart renders "
+      "no LISTEN_TLS_CLIENT_CA_FILE and the binary refuses to boot (ADR-0854). "
+      "Set `tls.clientCaSecret` (and `tls.clientCaSecretKey`) to the authority "
+      "that signs your callers' certificates, or `tls.clientAuth: \"off\"`."))
+      .Values.tls.clientAuth) }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- end }}
+
+{{/*
+THE SHAPE OF `server.limits`, AND THE ONE RULE THE SCHEMA CANNOT STATE (ADR-1006;
+yaadgaar #218).
+
+`values.schema.json` bounds each of the four limits to the range `yadgar-lifecycle`
+enforces, types it `integer` and makes it `required`. Two things it cannot see:
+
+  - `server` or `server.limits` itself, deleted or made a scalar. This chart's
+    `values.yaml` declares the block, so an override of `server: null` DELETES it (helm
+    deletes a null-valued key a chart in the tree declares and restores no default).
+    Since yaadgaar #327 the schema's root `required: [server]` refuses `server: null`
+    FIRST, so with schema validation on an adopter sees only helm's schema line and the
+    `server` is absent arm below is NOT reached. It is not dead: it is the floor under
+    `--skip-schema-validation`, where no other check gives the cause (without it the
+    `kindIs "map"` arm would say only that `server` is invalid (null)).
+    `scripts/tests/test_server_limits_schema.py` pins it (yaadgaar #562). The
+    ADR-0794 idiom (`hasKey`, then `kindIs "map"`) refuses it here with a sentence naming
+    the key, before this file reads a leaf of it.
+  - A RULE BETWEEN TWO KEYS. `keepaliveTimeoutSeconds` must be strictly below
+    `keepaliveIntervalSeconds`, or the next keepalive PING goes out before the last one
+    could be judged lost. The binary refuses the same pair at boot
+    (`ServerLimitsError::KeepaliveTimeoutNotBelowInterval`); refusing it here means the
+    mistake is found at render, before a pod crash-loops on it.
+
+Not counted by `scripts/tests/test_render_checks.py`'s `EXPECTED_RENDER_CHECKS`: that
+count is the number of API-group capability checks, and these are value checks like
+the `tls.clientAuth` ones above.
+*/}}
+{{- if not (hasKey .Values "server") }}
+{{- fail (join "" (list
+      "tag-db: `server` is absent from the values. It holds `server.limits`, the four "
+      "listener limits the binary refuses to boot without (ADR-1006). Helm deletes a "
+      "null-valued key that a chart in the tree declares, and restores no default. Write "
+      "the keys you mean, or omit `server` entirely and this chart's own defaults apply.")) }}
+{{- end }}
+{{- if not (kindIs "map" .Values.server) }}
+{{- fail (printf (join "" (list
+      "tag-db: `server` must be a map holding `limits` and is %s (%s). Omit it to take this "
+      "chart's defaults."))
+      (kindOf .Values.server) (toJson .Values.server)) }}
+{{- end }}
+{{- if not (hasKey .Values.server "limits") }}
+{{- fail (join "" (list
+      "tag-db: `server.limits` is absent. The binary refuses to boot without its four "
+      "values (ADR-1006). Write the keys you mean, or omit `server` entirely and this "
+      "chart's own defaults apply.")) }}
+{{- end }}
+{{- if not (kindIs "map" .Values.server.limits) }}
+{{- fail (printf (join "" (list
+      "tag-db: `server.limits` must be a map and is %s (%s). Omit it to take this chart's "
+      "defaults."))
+      (kindOf .Values.server.limits) (toJson .Values.server.limits)) }}
+{{- end }}
+{{- if ge (int64 .Values.server.limits.keepaliveTimeoutSeconds) (int64 .Values.server.limits.keepaliveIntervalSeconds) }}
+{{- fail (printf (join "" (list
+      "tag-db: `server.limits.keepaliveTimeoutSeconds` (%v) is not below "
+      "`server.limits.keepaliveIntervalSeconds` (%v). The next keepalive PING would be sent "
+      "before the last one could be judged lost, and tag-db refuses to boot this way "
+      "(ADR-1006). Lower the timeout or raise the interval."))
+      .Values.server.limits.keepaliveTimeoutSeconds .Values.server.limits.keepaliveIntervalSeconds) }}
+{{- end }}
+
+{{/*
+THE FIVE NUMERIC KNOBS THE SCHEMA LEAVES UNTYPED MUST BE WHOLE NUMBERS (yaadgaar 347).
+`templates/deployment.yaml` renders every numeric env var through `int64`, so that a
+number read from a values FILE (float64 1000000) prints as `1000000` and not `1e+06`.
+`int64` turns the string `abc` into 0 without a word, so the shapes it would swallow
+are refused here, by name, before it runs. `int64` also maps an over-range value
+without a word (a 20-digit string to 0, a values-file 1e20 to -9223372036854775808)
+and parses a string with a leading zero as octal (`0123` to 83, `08` to 0), so a
+string is at most 18 digits with no leading zero and a number is below 1e18. A string
+of digits stays valid (`--set-string replicaCount=2` is accepted by design, ADR-0847),
+and so does any non-negative whole number in range. `database.port` is also refused
+above 65535, the largest TCP port, and below 1: port 0 listens on nothing. The four replica
+counts (`replicaCount`, `autoscaling.minReplicas`, `autoscaling.maxReplicas` and, while
+`database.create` is true, `database.instance.replicas`) are also refused above 2147483647,
+the int32 field Kubernetes stores a replica count in (yaadgaar 482); `templates/deployment.yaml`,
+`scaledobject.yaml` and `mariadb.yaml` render them through `int64`, so a values-file 1000000
+prints `1000000` and not `1e+06`. This block comes last: `database` and `autoscaling` are
+confirmed maps by the blocks above, so a missing key reads as nil and is refused too.
+
+THE GRACE PERIOD, THE preStop SLEEP AND maxSkew RIDE ON THE SAME LOOP (yaadgaar 550).
+`templates/deployment.yaml` renders all three through `| int64`, and `int64` turns 1.5
+into 1 and `"035"` into 29 without a word, so this check runs before the cast. All three
+are bounded at 999999, the largest value a float64 prints without an exponent, and
+`topologySpread.maxSkew` is refused below 1 (the API requires it greater than zero).
+`terminationGracePeriodSeconds` and `preStopSleepSeconds` sit behind `with`, which skips
+nil and the NUMBER 0, so each is checked only when its key is present and not null.
+`with` PASSES THE STRING "0": every non-empty string is true to a Go template, so
+`--set-string terminationGracePeriodSeconds=0` used to render `terminationGracePeriodSeconds: 0`,
+an immediate SIGKILL. For these two keys (`$refuseZeroString`) a string whose `int64` is 0 is
+therefore refused by name, after the whole-number check (yaadgaar 639). It is the one carve-out
+from ADR-0847. Today the regex admits exactly one such string, "0" ("00", " 0", "0.0" and "-0"
+are refused as not whole); comparing `int64` and not the exact string keeps "00" refused if the
+regex is ever loosened. The number 0 is not refused. `topologySpread.maxSkew` is guarded by
+`if`, not `with`, and its floor of 1 already refuses "0", so it is not marked.
+`topologySpread.maxSkew` is read only while `topologySpread` is a map and `enabled` is
+true, so a bad skew in a spread that is off changes nothing and is not refused.
+`database.instance.replicas` is refused below 1 (yaadgaar 645): `replicas: 0` renders a MariaDB
+with no pods. The floor is 1 and not 3, because `values.yaml` and the MariaDB plan keep one
+replica and name no Galera minimum.
+*/}}
+{{- $checks := dict
+      "database.port" .Values.database.port
+      "database.maxConnections" .Values.database.maxConnections
+      "database.engineMaxConnections" .Values.database.engineMaxConnections
+      "replicaCount" .Values.replicaCount
+      "autoscaling.minReplicas" .Values.autoscaling.minReplicas
+      "autoscaling.maxReplicas" .Values.autoscaling.maxReplicas }}
+{{- if and .Values.database.create (kindIs "map" .Values.database.instance) }}
+{{- $_ := set $checks "database.instance.replicas" .Values.database.instance.replicas }}
+{{- end }}
+{{- if and (hasKey .Values "terminationGracePeriodSeconds") (not (kindIs "invalid" .Values.terminationGracePeriodSeconds)) }}
+{{- $_ := set $checks "terminationGracePeriodSeconds" .Values.terminationGracePeriodSeconds }}
+{{- end }}
+{{- if and (hasKey .Values "preStopSleepSeconds") (not (kindIs "invalid" .Values.preStopSleepSeconds)) }}
+{{- $_ := set $checks "preStopSleepSeconds" .Values.preStopSleepSeconds }}
+{{- end }}
+{{- if and (kindIs "map" .Values.topologySpread) .Values.topologySpread.enabled }}
+{{- $_ := set $checks "topologySpread.maxSkew" .Values.topologySpread.maxSkew }}
+{{- end }}
+{{- $ceiling := dict
+      "terminationGracePeriodSeconds" 999999
+      "preStopSleepSeconds" 999999
+      "topologySpread.maxSkew" 999999 }}
+{{- $refuseZeroString := dict
+      "terminationGracePeriodSeconds" true
+      "preStopSleepSeconds" true }}
+{{- range $key, $value := $checks }}
+{{- $whole := false }}
+{{- if kindIs "string" $value }}
+{{- $whole = regexMatch "^(0|[1-9][0-9]{0,17})$" $value }}
+{{- else if or (kindIs "float64" $value) (kindIs "int64" $value) (kindIs "int" $value) }}
+{{- $whole = and (ge (float64 $value) 0.0) (lt (float64 $value) 1.0e18) (eq (floor (float64 $value)) (float64 $value)) }}
+{{- end }}
+{{- if not $whole }}
+{{- fail (printf (join "" (list
+      "tag-db: `%s` must be a whole number of at least 0 and below 10^18, written without "
+      "a leading zero, and is %s (%s). The chart renders it into a numeric setting through "
+      "`int64`, which turns a word or an out-of-range number into another number without "
+      "a warning. Write digits only, for example `1000`."))
+      $key (kindOf $value) (toJson $value)) }}
+{{- end }}
+{{- if and (hasKey $refuseZeroString $key) (kindIs "string" $value) (eq (int64 $value) 0) }}
+{{- fail (printf "tag-db: `%s` is the string %s, which a `with` guard treats as set, so it would render as 0 and not as the API default. Write the number 0 (`--set`, not `--set-string`) or delete the key to leave the field unset (yaadgaar 639)." $key (toJson $value)) }}
+{{- end }}
+{{- if and (eq $key "database.port") (gt (int64 $value) 65535) }}
+{{- fail (printf "tag-db: `database.port` must be at most 65535, the largest TCP port, and is %s." (toJson $value)) }}
+{{- end }}
+{{- if and (eq $key "database.port") (lt (int64 $value) 1) }}
+{{- fail (printf "tag-db: `database.port` must be at least 1, because port 0 listens on nothing, and is %s." (toJson $value)) }}
+{{- end }}
+{{- if and (hasKey $ceiling $key) (gt (int64 $value) (int64 (get $ceiling $key))) }}
+{{- fail (printf "tag-db: `%s` must be at most %d, the largest value a float64 prints without an exponent, and is %s." $key (int64 (get $ceiling $key)) (toJson $value)) }}
+{{- end }}
+{{- if and (eq $key "topologySpread.maxSkew") (lt (int64 $value) 1) }}
+{{- fail (printf "tag-db: `topologySpread.maxSkew` must be at least 1, because the API requires it greater than zero, and is %s." (toJson $value)) }}
+{{- end }}
+{{- if and (eq $key "database.instance.replicas") (lt (int64 $value) 1) }}
+{{- fail (printf "tag-db: `database.instance.replicas` must be at least 1 while `database.create` is true, because a MariaDB with no replica is a database with no pods, and is %s." (toJson $value)) }}
+{{- end }}
+{{- if and (ne $key "database.port") (ne $key "database.maxConnections") (ne $key "database.engineMaxConnections") (not (hasKey $ceiling $key)) (gt (int64 $value) 2147483647) }}
+{{- fail (printf "tag-db: `%s` must be at most 2147483647, the largest value of the int32 field Kubernetes stores a replica count in, and is %s." $key (toJson $value)) }}
+{{- end }}
+{{- end }}
+{{- /*
+AUTOSCALING FLOOR, D55 (yaadgaar 482, ruled 2026-11-03). `autoscaling.minReplicas` feeds KEDA's
+`minReplicaCount`, and D55 makes at least two pods a correctness property, not a tuning choice.
+Refused below 2 while `autoscaling.enabled` is true. Placed after the whole-number check above, so
+`int64` reads a confirmed whole number; `autoscaling.enabled` is a confirmed bool by the shape blocks.
+While autoscaling is off the knob is not read, and `replicaCount: 0` stays legal (scale to zero).
+`autoscaling.maxReplicas` is refused below `autoscaling.minReplicas` under the same toggle (yaadgaar 645):
+KEDA takes a `maxReplicaCount` below its `minReplicaCount` without a word. Equal is legal (a fixed size).
+*/}}
+{{- if .Values.autoscaling.enabled }}
+{{- if lt (int64 .Values.autoscaling.minReplicas) 2 }}
+{{- fail (printf (join "" (list
+      "tag-db: `autoscaling.minReplicas` must be at least 2 while `autoscaling.enabled` is true, and is %s. "
+      "It renders as the ScaledObject's `minReplicaCount`, and below 2 the service can run on one pod or "
+      "none, which D55 forbids. Write 2 or more, or set `autoscaling.enabled: false`."))
+      (toJson .Values.autoscaling.minReplicas)) }}
+{{- end }}
+{{- if lt (int64 .Values.autoscaling.maxReplicas) (int64 .Values.autoscaling.minReplicas) }}
+{{- fail (printf (join "" (list
+      "tag-db: `autoscaling.maxReplicas` must be at least `autoscaling.minReplicas` while `autoscaling.enabled` "
+      "is true, and is %s against %s. They render as the ScaledObject's `maxReplicaCount` and "
+      "`minReplicaCount`, and a ceiling below the floor is a ScaledObject KEDA cannot scale. Raise "
+      "`autoscaling.maxReplicas`, or set `autoscaling.enabled: false`."))
+      (toJson .Values.autoscaling.maxReplicas) (toJson .Values.autoscaling.minReplicas)) }}
+{{- end }}
+{{- end }}
+{{- /*
+THE MARIADB INSTANCE'S OWN KNOBS (yaadgaar #595), behind `database.create`, the toggle
+that renders the MariaDB they configure. `templates/mariadb.yaml` reads `database.instance.image`
+and the rest of the block, and names the root-password Secret from
+`database.instance.rootPasswordSecret`. The schema leaves both keys untyped, so
+neither it nor any arm above stopped:
+
+  - a missing or null `database.instance`, which died inside `mariadb.yaml` with a bare
+    template trace that names no key;
+  - a `database.instance` that is not a map, which died the same way;
+  - a missing or null `rootPasswordSecret`, which rendered `rootPasswordSecretKeyRef.name:`
+    EMPTY, and an empty or non-DNS-1123 one, which rendered a Secret name the operator
+    cannot resolve. mariadb-operator would wait for a Secret it never finds, at apply time.
+
+These arms are the ONLY guard for these keys: the schema precedes none of them, and
+they stay the floor under `--skip-schema-validation` if it ever does (ADR-1150).
+Nested so each arm reads only what the arm above confirmed: `len` and `regexMatch` raise on
+a non-string, and `.rootPasswordSecret` raises on a non-map.
+Placed BEFORE the app account's own read of `instance.rootPasswordSecret` below, which runs only
+with `database.createAppAccount` on: a null block is refused here by name, not raised there.
+*/}}
+{{- if .Values.database.create }}
+{{- $instance := .Values.database.instance }}
+{{- if kindIs "invalid" $instance }}
+{{- fail (join "" (list
+      "tag-db: `database.instance` is absent while `database.create` is true. The chart renders the "
+      "MariaDB instance's image, TLS, storage and resources from it. `values.yaml` declares the block, "
+      "so it is missing only when a values file wrote `instance:` with NO VALUE: helm deletes a "
+      "null-valued key a chart declares and restores no default. Restore the block, or set "
+      "`database.create: false`.")) }}
+{{- else if not (kindIs "map" $instance) }}
+{{- fail (printf (join "" (list
+      "tag-db: `database.instance` must be a map while `database.create` is true, and is %s (%s). "
+      "The chart renders the MariaDB instance's image, TLS, storage and resources from its keys."))
+      (kindOf $instance) (toJson $instance)) }}
+{{- else }}
+{{- $root := $instance.rootPasswordSecret }}
+{{- if kindIs "invalid" $root }}
+{{- fail (join "" (list
+      "tag-db: `database.instance.rootPasswordSecret` is absent while `database.create` is true. It names "
+      "the Secret mariadb-operator mints the MariaDB root password into, and an empty name renders "
+      "`rootPasswordSecretKeyRef.name` blank. Write the Secret's name, a DNS-1123 subdomain.")) }}
+{{- else if not (kindIs "string" $root) }}
+{{- fail (printf (join "" (list
+      "tag-db: `database.instance.rootPasswordSecret` must be a string while `database.create` is true, "
+      "and is %s (%s). It names a Secret. Write the name as a string; with `--set`, use `--set-string`."))
+      (kindOf $root) (toJson $root)) }}
+{{- else if eq $root "" }}
+{{- fail (join "" (list
+      "tag-db: `database.instance.rootPasswordSecret` is empty while `database.create` is true. It names "
+      "the Secret mariadb-operator mints the MariaDB root password into, and an empty name renders "
+      "`rootPasswordSecretKeyRef.name` blank. Write the Secret's name, a DNS-1123 subdomain.")) }}
+{{- else if not (and (le (len $root) 253) (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$" $root)) }}
+{{- fail (printf (join "" (list
+      "tag-db: `database.instance.rootPasswordSecret` must be a DNS-1123 subdomain (lowercase letters, "
+      "digits, `-` and `.`, at most 253 characters), and is %s. It names a Secret."))
+      (toJson $root)) }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- /*
+THE APP ACCOUNT (yaadgaar #411, ADR-1142 rules 1, 2, 5 and 6), behind `database.create`,
+the toggle that renders it. Placed after the whole-number check above, so the knobs the
+cap is computed from are confirmed whole numbers.
+
+  - `appUser` and `appPasswordSecret` must be non-empty strings. `kindIs "string"` comes
+    before any `eq`, because `eq` between a string and a number is a raise, not a refusal.
+  - `appUser` must match `^[a-z][a-z0-9_]{0,31}$`, a MariaDB user name with no quote.
+  - `appUser` must differ from `user`, and `appPasswordSecret` from `passwordSecret`:
+    two accounts on one password, or one account under two caps, is what ADR-1142 rules
+    out.
+  - `appPasswordSecret` must differ from `instance.rootPasswordSecret`. The operator
+    mints the root password into that Secret, under the same `password` key, with
+    `generate: true`. The hook, and the admission policy that allows it exactly that
+    one name (yaadgaar #566), would otherwise pre-seed the root password.
+  - `appPasswordSecret` must be a DNS-1123 subdomain: it is a Secret name, and it is
+    written into the hook Job's script, so only a name's characters may reach it.
+  - `appPasswordJob.image` must be pinned by digest: that Job mints a credential.
+  - The computed `maxUserConnections` must fit `engineMaxConnections - engineOperatorReserve`,
+    the same headroom `yadgar-store` checks the pool against at boot.
+
+BEHIND BOTH TOGGLES. `database.createAppAccount` defaults false even where `database.create`
+is on, because the parent chart sets `create: true` and keeps literal registries of every
+object it renders: its `pre_pin_parent` gate could never pass a pin that added objects at
+its settings. The parent turns `createAppAccount` on in the PR that updates those literals.
+The toggle's own shape is guarded first, behind `create`, by ADR-0797/ADR-0850's two-part
+test: `"false"` would otherwise read as ON.
+
+Not counted by `scripts/tests/test_render_checks.py`'s `EXPECTED_RENDER_CHECKS`: these are
+value checks, like the `server.limits` ones above.
+*/}}
+{{- if .Values.database.create }}
+{{- if not (hasKey .Values.database "createAppAccount") }}
+{{- fail (join "" (list
+      "tag-db: `database.createAppAccount` is absent. This chart's `values.yaml` declares it "
+      "false, so it is missing only when a values file wrote `createAppAccount:` with NO VALUE "
+      "— helm deletes a null-valued key a chart declares and restores no default. Write "
+      "`database.createAppAccount: false` to leave the app account uncreated, or `true`.")) }}
+{{- end }}
+{{- if not (kindIs "bool" .Values.database.createAppAccount) }}
+{{- fail (printf (join "" (list
+      "tag-db: `database.createAppAccount` must be true or false and is %s (%s). The "
+      "templates gate on bare truthiness, so \"false\" would CREATE the app account. "
+      "Write the bare word `true` or `false`."))
+      (kindOf .Values.database.createAppAccount) (toJson .Values.database.createAppAccount)) }}
+{{- end }}
+{{- end }}
+{{- if and .Values.database.create .Values.database.createAppAccount }}
+{{- $db := .Values.database }}
+{{- range $key := list "appUser" "appPasswordSecret" }}
+{{- $value := get $db $key }}
+{{- if not (and (kindIs "string" $value) $value) }}
+{{- fail (printf (join "" (list
+      "tag-db: `database.%s` must be a non-empty string while `database.create` is true, "
+      "and is %s (%s). The chart renders the app account's User and its password Secret "
+      "from it (ADR-1142)."))
+      $key (kindOf $value) (toJson $value)) }}
+{{- end }}
+{{- end }}
+{{- /* Nested: `helm lint` logs a `fail` and keeps going, and `eq` on a non-string raises. */}}
+{{- if and (kindIs "string" $db.appUser) (kindIs "string" $db.appPasswordSecret) }}
+{{- if not (regexMatch "^[a-z][a-z0-9_]{0,31}$" $db.appUser) }}
+{{- fail (printf (join "" (list
+      "tag-db: `database.appUser` must be a MariaDB user name of 1 to 32 characters: a "
+      "lowercase letter, then lowercase letters, digits or `_`. It is %s. No quote or other "
+      "character may reach the account the operator creates from it."))
+      (toJson $db.appUser)) }}
+{{- end }}
+{{- if eq $db.appUser (toString $db.user) }}
+{{- fail (printf (join "" (list
+      "tag-db: `database.appUser` (%s) must differ from `database.user`. `database.user` is "
+      "the account mariadb-operator creates with its own cap of 20; the app account is a "
+      "second one with a computed cap (ADR-1142 rule 1)."))
+      (toJson $db.appUser)) }}
+{{- end }}
+{{- if eq $db.appPasswordSecret (toString $db.passwordSecret) }}
+{{- fail (printf (join "" (list
+      "tag-db: `database.appPasswordSecret` (%s) must differ from `database.passwordSecret`. "
+      "Sharing it would give two accounts one password (ADR-1142 rule 2)."))
+      (toJson $db.appPasswordSecret)) }}
+{{- end }}
+{{- if eq $db.appPasswordSecret (toString $db.instance.rootPasswordSecret) }}
+{{- fail (printf (join "" (list
+      "tag-db: `database.appPasswordSecret` (%s) must differ from `database.instance.rootPasswordSecret`. "
+      "mariadb-operator mints the root password into that Secret under the same `password` key, "
+      "so the hook, which the admission policy allows to create exactly that name, could pre-seed "
+      "the root password (yaadgaar #566)."))
+      (toJson $db.appPasswordSecret)) }}
+{{- end }}
+{{- if not (and (le (len $db.appPasswordSecret) 253) (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$" $db.appPasswordSecret)) }}
+{{- fail (printf (join "" (list
+      "tag-db: `database.appPasswordSecret` must be a DNS-1123 subdomain (lowercase letters, "
+      "digits, `-` and `.`, at most 253 characters), and is %s. It names a Secret."))
+      (toJson $db.appPasswordSecret)) }}
+{{- end }}
+{{- end }}
+{{- $image := "" }}
+{{- if kindIs "map" $db.appPasswordJob }}
+{{- $image = $db.appPasswordJob.image }}
+{{- end }}
+{{- if not (and (kindIs "string" $image) (regexMatch "^[^@[:space:]]+@sha256:[0-9a-f]{64}$" $image)) }}
+{{- fail (printf (join "" (list
+      "tag-db: `database.appPasswordJob.image` must be pinned by digest "
+      "(`<repository>@sha256:<64 hex>`), and is %s. The hook Job it names mints the app "
+      "account's password, and a tag is a moving pointer."))
+      (toJson $image)) }}
+{{- end }}
+{{- $cap := include "tag-db.appMaxUserConnections" . | int64 }}
+{{- $headroom := sub (int64 $db.engineMaxConnections) (int64 $db.engineOperatorReserve) }}
+{{- if gt $cap $headroom }}
+{{- fail (printf (join "" (list
+      "tag-db: the app account's maxUserConnections, %d = (max(autoscaling.maxReplicas, "
+      "replicaCount) + rollingUpdate.maxSurge) x database.maxConnections + 1, is above "
+      "`database.engineMaxConnections` - `database.engineOperatorReserve` = %d. The engine "
+      "could not serve every connection the account may open. Lower the pool or the "
+      "replica knobs, or raise the engine's ceiling (ADR-1142 rule 6)."))
+      $cap $headroom) }}
+{{- end }}
+{{- end }}
