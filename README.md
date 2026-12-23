@@ -11,8 +11,22 @@ SQL dialects), D51 (one vocabulary behind `ResolveTags`), D69 (the probe), D70
 
 ## What this release serves
 
-This is stage S3 of the plan: the skeleton, the schema and the seed. Every one of
-the seven `TagDbService` RPCs answers `UNIMPLEMENTED`; S4 and S5 implement them.
+Stages S3 and S4 of the plan: the skeleton, the schema, the seed, and four of the
+seven `TagDbService` RPCs. The three curation RPCs (`PromoteTag`, `AliasTag`,
+`RetireTag`) answer `UNIMPLEMENTED` until S5.
+
+| RPC            | What it does                                                                                                                                 |
+| -------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ResolveTags`  | Names to the ids a record stores (ADR-1796): exact, alias, retired or proposed row, then prefix, else PROPOSED. Counts each use; keyed (D9). |
+| `BatchGetTags` | Ids to rows, with each alias's target (ADR-1796). Unknown ids are listed, not refused.                                                       |
+| `ExpandTags`   | Names to alias-expanded id sets for filters (ADR-1799, OR9 (a)).                                                                             |
+| `ListTags`     | Keyset pages by id, an optional status filter; `page_size` 0 means 50, above 500 means 500.                                                  |
+
+Every transaction runs at READ COMMITTED. A writing `ResolveTags` claims its key
+first (`yadgar-store`'s claim unit, ADR-1620), then counts each name in ascending
+byte order, and runs again up to three times on a deadlock before it answers
+`UNAVAILABLE`. A usage count moves neither `version` nor `updated_at`. Every pool
+acquire is bounded by the caller's `grpc-timeout` (ADR-1019).
 
 | Migration | Name                 | What it does                                                                                                              |
 | --------- | -------------------- | ------------------------------------------------------------------------------------------------------------------------- |
