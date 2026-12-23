@@ -67,7 +67,7 @@ yadgar-telemetry = { git = "https://github.com/yadgarhq/telemetry.git", tag = "v
 # `asn1-rs`, `der-parser`, `oid-registry` and `nom`, plus `sha2` and the
 # `metrics` facade. The dependency subtree of this crate goes from 20 to 58
 # packages, which is what the original flag was buying. It buys the wrong thing:
-# `tag-db-tls` expires 2026-12-01T19:35:07Z, cert-manager renews it, and a
+# `task-db-tls` (the template's certificate) expired 2026-12-01T19:35:07Z, cert-manager renews it, and a
 # process that read its leaf once at boot presents the old one until something
 # restarts it. See `src/rotate.rs`.
 #

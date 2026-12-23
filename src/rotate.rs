@@ -10,13 +10,13 @@
 //!
 //! # Why this service needed it, and why it did not have it
 //!
-//! `tag-db` took `yadgar-lifecycle` with `default-features = false`, which
+//! `task-db`, this module's template, took `yadgar-lifecycle` with `default-features = false`, which
 //! compiles the whole `rotate` module out. The manifest said so and gave a
 //! reason: nothing here ends the serving future on its own, so the drain budget
 //! would have been a number bounding nothing. That was true of the drain and
 //! never true of the certificate.
 //!
-//! **THE DATE WAS 2026-12-01.** `tag-db-tls` expires then. cert-manager
+//! **THE DATE WAS 2026-12-01.** `task-db-tls`, the template's certificate, expired then. cert-manager
 //! rewrites the Secret at renewal and kubelet swaps the mount, but a process
 //! that read its leaf once at boot goes on presenting the OLD one until
 //! something restarts it — so after that date every internal mTLS handshake into
