@@ -8,7 +8,8 @@ const NAMED: usize = 8;
 
 /// The most entries a `ResolveTags` or `ExpandTags` request carries
 /// (`plans/the-tag-module.md`, "Normalisation" step 3: "more than 32 entries,
-/// counted before" duplicates collapse). `tag` refuses first; `tag-db` holds
+/// counted before" duplicates collapse; `tag.proto` documents both refusals
+/// since proto v4.0.0). `tag` refuses first; `tag-db` holds
 /// the same bound as a backstop, before it takes a connection, so an
 /// over-limit request costs the pool nothing and the claim payload stays
 /// sized for 32 names.
@@ -67,9 +68,10 @@ fn contended(e: &sqlx::Error) -> bool {
 /// Whether `name` is already normalised: 1-64 characters, each in
 /// `[a-z0-9.:-]`.
 ///
-/// **NO UNDERSCORE.** ADR-1624: "No underscore is allowed." The bracket text
-/// `[a-z0-9._:-]` in the plan and in `tag.proto` lists one; migration 1's
-/// CHECK and this check follow the sentence. tag-db does not normalise:
+/// **NO UNDERSCORE.** ADR-1624: "No underscore is allowed." `tag.proto`
+/// states `[a-z0-9.:-]` since proto v4.0.0; the plan's bracket text
+/// `[a-z0-9._:-]` still lists one (#1104). Migration 1's CHECK and this check
+/// follow the sentence. tag-db does not normalise:
 /// `tag` does (D51). This is the backstop the CHECK also enforces.
 pub fn normalised(name: &str) -> bool {
     (1..=64).contains(&name.len())

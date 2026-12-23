@@ -84,7 +84,9 @@ message ResolvedTag {
 // exists to prevent.
 //
 // REFUSALS (ADR-1621):
-//   - A name that is not already normalised ([a-z0-9._:-], 1-64 characters;
+//   - More than 32 entries in `tags`, counted before duplicates collapse,
+//     refuses the whole request INVALID_ARGUMENT.
+//   - A name that is not already normalised ([a-z0-9.:-], 1-64 characters;
 //     for example "Foo", a space, "_x") refuses the whole request
 //     INVALID_ARGUMENT, naming it. tag-db does not normalise; tag does.
 //   - reject_unknown = true and at least one unknown name refuses the whole
@@ -97,8 +99,10 @@ message ResolvedTag {
 // no counts (ADR-1643).
 message ResolveTagsRequest {
   yadgar.common.v1.Scope scope = 1;
-  // Each name must already be normalised: [a-z0-9._:-], 1-64 characters.
+  // Each name must already be normalised: [a-z0-9.:-], 1-64 characters.
   // Any other name refuses the whole request INVALID_ARGUMENT, naming it.
+  // At most 32 entries, counted before duplicates collapse; more is
+  // INVALID_ARGUMENT.
   repeated string tags = 2;
   // DEPRECATED and IGNORED (ADR-1621). Its value never changes the result;
   // reject_unknown decides. It once meant "false rejects unknown tags"; that
