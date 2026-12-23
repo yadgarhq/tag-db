@@ -18,7 +18,7 @@ const FROZEN: [(u64, &str, &str); 3] = [
     (
         1,
         "create_tag",
-        "880e39b2be0ced678b564a2179c5e4f1d6afd0c6babb422f27af2200f8ab7d34",
+        "91e93d736d323969c5d7d460053019b7580ab2292190827a554dbe28f4c0257b",
     ),
     (
         2,

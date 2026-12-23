@@ -65,10 +65,15 @@ async fn an_empty_database_boots_to_migration_3_with_both_tables() {
 /// `Foo` is refused by the CHECK, which is case-sensitive only because `name`
 /// is `utf8mb4_bin`: under the default collation `REGEXP` folds case and `Foo`
 /// would pass. `_anchor` is refused by the CHECK (no underscore, ADR-1624).
+/// `a\n` and `decision\n` are refused too: PCRE's `$` matches before a final
+/// newline, so an anchored `^...$` pattern would accept them.
 #[tokio::test]
 async fn the_check_refuses_an_uppercase_name_and_an_underscore() {
     let w = World::fresh("tag_db_migration_check").await;
-    for (i, name) in ["Foo", "_anchor", "a_b", "", "a b"].into_iter().enumerate() {
+    for (i, name) in ["Foo", "_anchor", "a_b", "", "a b", "a\n", "decision\n"]
+        .into_iter()
+        .enumerate()
+    {
         let err = insert_tag(&w.pool, &format!("yadgar:tag:check-{i}"), name)
             .await
             .expect_err(name);

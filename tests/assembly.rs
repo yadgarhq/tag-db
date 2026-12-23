@@ -6,7 +6,7 @@
 //! watch, that an identical-bytes swap does not, that an unreadable mount is
 //! survived, that the leaf rather than the issuer is what the gauge reports.
 //! None of that is repeated here. What is here is the claim only this repository
-//! can make: **an `tag-db` configured this way reads exactly these files, so
+//! can make: **a `tag-db` configured this way reads exactly these files, so
 //! exactly these files are watched.**
 //!
 //! **THE MUTANT THIS FILE EXISTS TO KILL.** The watch set is one call in

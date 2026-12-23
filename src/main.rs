@@ -292,7 +292,7 @@ fn configure() -> Result<Configured, Box<dyn std::error::Error>> {
     // `ObsoleteRequireTls` on the operator's terminal instead of the paragraph
     // saying which key to set instead. Every refusal in `boot` is written as a
     // sentence for somebody reading a crash loop, and Debug threw all of them
-    // away. `task` has stringified for the same reason since its own transport
+    // away. `yadgarhq/task` has stringified for the same reason since its own transport
     // landed.
     let config = boot::pool_config(|key| std::env::var(key).ok()).map_err(|e| e.to_string())?;
     // The migration lock's wait, read beside the pool's knobs (ledger 814,

@@ -40,7 +40,7 @@
 //! design and `Drain::Finished(Err)` exits 1 either way, so nothing about
 //! the drain's own outcome moves the code this file asserts.
 //!
-//! **A REAL ENGINE IS NEEDED**, unlike `task`'s own copy of this file: D7's
+//! **A REAL ENGINE IS NEEDED**, unlike `yadgarhq/task`'s own copy of this file: D7's
 //! capability probe and the migration both run before `main` ever listens,
 //! so `wait_until_listening` only returns once both have succeeded against
 //! [`support::dsn`]'s engine — the same one every other integration test in

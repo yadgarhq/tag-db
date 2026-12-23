@@ -30,6 +30,10 @@ pub fn migrations() -> Result<MigrationSet, MigrationError> {
 /// bracket expression as written lists `_`; the sentence after it and the S3
 /// criterion (`_anchor` is refused) exclude it, so the CHECK does.
 ///
+/// **NO `$` ANCHOR.** PCRE's `$` also matches before a final newline, so
+/// `^[a-z0-9.:-]+$` accepts `decision\n`. The CHECK instead refuses any
+/// character outside the set, and `CHAR_LENGTH` bounds the length.
+///
 /// `canonical_urn` carries an index of its own: `ExpandTags` reads every alias
 /// of a target through it (ADR-1799).
 ///
@@ -63,7 +67,7 @@ fn create_tag() -> Migration {
                   KEY ix_tag_canonical_urn (canonical_urn),
                   CONSTRAINT ck_tag_name CHECK (
                       CHAR_LENGTH(name) BETWEEN 1 AND 64
-                      AND name REGEXP '^[a-z0-9.:-]+$'
+                      AND NOT name REGEXP '[^a-z0-9.:-]'
                   )
               ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4"
             .into(),
