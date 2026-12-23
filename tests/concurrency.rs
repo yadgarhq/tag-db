@@ -184,3 +184,48 @@ async fn alias_and_resolve_on_the_same_two_rows_take_their_locks_in_one_order() 
     assert_eq!(w.usage("aa").await, 101);
     assert_eq!(w.usage("zz").await, 101);
 }
+
+/// RetireTag(T) and AliasTag(S -> T) race on non-reserved rows. Exactly one
+/// wins each time, and never both: S an ALIAS of a RETIRED T is the state the
+/// alias target's lock exists to prevent ("an alias always points at a
+/// CANONICAL row").
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn retire_and_alias_onto_the_same_target_never_both_win() {
+    const PAIRS: usize = 200;
+    let w = Arc::new(World::with_pool_size("tag_db_conc_retire_alias", WIDTH).await);
+    let mut pairs = Vec::with_capacity(PAIRS);
+    for i in 0..PAIRS {
+        let s = w.seed_tag(&format!("s{i}"), PROPOSED, None, false, 0).await;
+        let t = w
+            .seed_tag(&format!("t{i}"), CANONICAL, None, false, 0)
+            .await;
+        pairs.push((i, s, t));
+    }
+
+    let _one_at_a_time = SERIAL.lock().await;
+    let mut calls = Vec::with_capacity(PAIRS);
+    for (i, s, t) in pairs {
+        let w = Arc::clone(&w);
+        calls.push(tokio::spawn(async move {
+            let retire = {
+                let (w, t) = (Arc::clone(&w), t.clone());
+                tokio::spawn(async move { w.retire(&t, 1, fresh_key()).await })
+            };
+            let alias = w.alias(&s, &t, 1, fresh_key()).await;
+            (i, retire.await.expect("join"), alias)
+        }));
+    }
+    for call in calls {
+        let (i, retire, alias) = call.await.expect("join");
+        let source = w.row(&format!("s{i}")).await;
+        let target = w.row(&format!("t{i}")).await;
+        assert!(
+            !(source.status == ALIAS && target.status == RETIRED),
+            "pair {i}: s{i} is an ALIAS of a RETIRED t{i}"
+        );
+        assert!(
+            retire.is_ok() != alias.is_ok(),
+            "pair {i}: exactly one call wins, got retire {retire:?} and alias {alias:?}"
+        );
+    }
+}

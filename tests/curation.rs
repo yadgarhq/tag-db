@@ -246,6 +246,7 @@ async fn an_alias_target_can_be_neither_aliased_nor_retired() {
     let w = World::fresh("tag_db_cur_target_pinned").await;
     let (_, decision) = decisions_aliased(&w).await;
     let other = w.seed_tag("other", CANONICAL, None, false, 0).await;
+    let claims = w.claims().await;
 
     let alias = w
         .alias(&decision, &other, 1, fresh_key())
@@ -255,11 +256,14 @@ async fn an_alias_target_can_be_neither_aliased_nor_retired() {
     assert_untokened(&alias, "AliasTag(decision, other)");
     assert_untokened(&retire, "RetireTag(decision)");
 
+    assert_eq!(w.claims().await, claims, "no refused call left a claim");
+
     let topic = w.seed_tag("topic", CANONICAL, None, false, 0).await;
     let topics = proposed(&w, "topics").await;
     w.alias(&topics, &topic, 1, fresh_key())
         .await
         .expect("alias");
+    let claims = w.claims().await;
     let alias = w
         .alias(&topic, &other, 1, fresh_key())
         .await
@@ -275,6 +279,7 @@ async fn an_alias_target_can_be_neither_aliased_nor_retired() {
             "{what}: {err:?}"
         );
     }
+    assert_eq!(w.claims().await, claims, "no refused call left a claim");
     assert_eq!(w.row("topic").await.status, CANONICAL);
     assert_eq!(w.row("topic").await.version, 1);
     let decision_row = w.row("decision").await;
@@ -299,6 +304,7 @@ async fn a_reserved_row_can_be_neither_aliased_nor_retired_and_the_refusal_has_n
     let w = World::fresh("tag_db_cur_reserved").await;
     let other = w.seed_tag("other", CANONICAL, None, false, 0).await;
     let before = w.snapshot().await;
+    let claims = w.claims().await;
 
     for (name, id) in yadgar_tag_db::seed::RESERVED {
         let alias = w
@@ -315,6 +321,34 @@ async fn a_reserved_row_can_be_neither_aliased_nor_retired_and_the_refusal_has_n
         }
     }
     assert_eq!(w.snapshot().await, before);
+    assert_eq!(w.claims().await, claims, "no refused call left a claim");
+}
+
+#[tokio::test]
+async fn an_alias_or_retired_target_is_refused() {
+    let w = World::fresh("tag_db_cur_target_status").await;
+    let (decisions, _) = decisions_aliased(&w).await;
+    let wip = proposed(&w, "wip").await;
+    w.retire(&wip, 1, fresh_key()).await.expect("retire");
+    let x = proposed(&w, "x").await;
+    let before = w.snapshot().await;
+    let claims = w.claims().await;
+
+    let to_alias = w
+        .alias(&x, &decisions, 1, fresh_key())
+        .await
+        .expect_err("a");
+    let to_retired = w.alias(&x, &wip, 1, fresh_key()).await.expect_err("r");
+
+    for (what, err) in [
+        ("AliasTag(x, decisions)", &to_alias),
+        ("AliasTag(x, wip)", &to_retired),
+    ] {
+        assert_untokened(err, what);
+        assert!(err.message().contains("not CANONICAL"), "{what}: {err:?}");
+    }
+    assert_eq!(w.snapshot().await, before);
+    assert_eq!(w.claims().await, claims);
 }
 
 #[tokio::test]
