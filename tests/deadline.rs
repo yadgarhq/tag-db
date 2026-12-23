@@ -148,6 +148,9 @@ async fn a_deadline_already_spent_answers_without_touching_the_pool() {
     assert!(started.elapsed() < Duration::from_millis(50));
 }
 
+/// How many times the dropped-`BEGIN` test tries to catch `BEGIN` on the wire.
+const ATTEMPTS: usize = 50;
+
 async fn in_transaction(w: &World) -> u64 {
     let mut conn = w.pool.acquire().await.expect("acquire");
     sqlx::query("SELECT @@in_transaction AS t")
@@ -162,17 +165,33 @@ async fn a_begin_dropped_on_the_wire_leaves_the_next_borrower_outside_any_transa
     let w = World::exhaustible("tag_db_deadline_begin_drop", CEILING).await;
     assert_eq!(in_transaction(&w).await, 0, "the fixture starts clean");
 
-    let mut held = txn::acquire(&w.pool, Deadline::none())
-        .await
-        .expect("acquire");
-    {
-        let mut begin = pin!(held.begin());
-        let first = poll_fn(|cx| Poll::Ready(begin.as_mut().poll(cx))).await;
-        assert!(
-            first.is_pending(),
-            "BEGIN answered inside one poll; the drop below tests nothing"
-        );
+    // ONE POLL writes `BEGIN` and reads whatever has arrived. A fast engine
+    // can answer before that poll returns (seen on CI), and then there is
+    // nothing on the wire to drop. Such an attempt is rolled back and tried
+    // again; only an attempt that left `BEGIN` pending is dropped and judged.
+    let mut pending = None;
+    for _ in 0..ATTEMPTS {
+        let mut held = txn::acquire(&w.pool, Deadline::none())
+            .await
+            .expect("acquire");
+        let answered = {
+            let mut begin = pin!(held.begin());
+            match poll_fn(|cx| Poll::Ready(begin.as_mut().poll(cx))).await {
+                Poll::Pending => None,
+                Poll::Ready(tx) => Some(tx.expect("begin").rollback().await),
+            }
+        };
+        match answered {
+            None => {
+                pending = Some(held);
+                break;
+            }
+            Some(rolled_back) => rolled_back.expect("rollback"),
+        }
     }
+    let held = pending.unwrap_or_else(|| {
+        panic!("BEGIN answered inside one poll {ATTEMPTS} times; the drop tests nothing")
+    });
     drop(held);
 
     assert_eq!(
