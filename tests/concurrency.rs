@@ -1,5 +1,6 @@
-//! `ResolveTags` under load: first sightings that race, and two calls that
-//! name the same rows in opposite orders.
+//! `ResolveTags` and curation under load: first sightings that race, two
+//! calls that name the same rows in opposite orders, and an `AliasTag` that
+//! locks the two rows a `ResolveTags` counts.
 //!
 //! **THE POOL IS WIDER THAN THE FIXTURE'S.** Contention is the subject, so
 //! each test names its own width: at four connections the hundred calls
@@ -113,4 +114,73 @@ async fn opposite_orders_through_a_prefix_neither_fail_nor_lose_a_count() {
         50,
         "only the exact a- calls count the prefix row"
     );
+}
+
+/// The lock order is the NAME's, on both sides. The rows are made by
+/// `ResolveTags` in reverse name order, so their UUIDv7 ids sort the other way
+/// (`id(zz) < id(aa)`): a curation call that locked by id, or by the
+/// primary-key order of one `IN (...) FOR UPDATE`, would take them opposite
+/// to the resolves and deadlock.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn alias_and_resolve_on_the_same_two_rows_take_their_locks_in_one_order() {
+    let w = Arc::new(World::with_pool_size("tag_db_conc_curation", WIDTH).await);
+    w.resolve(&["zz"]).await;
+    w.resolve(&["aa"]).await;
+    let (zz, aa) = (w.id_of("zz").await, w.id_of("aa").await);
+    assert!(zz < aa, "the ids must sort opposite to the names");
+    w.promote(&zz, 1, fresh_key())
+        .await
+        .expect("zz is the CANONICAL target");
+
+    let _one_at_a_time = SERIAL.lock().await;
+    let before = deadlocks(&w).await;
+    let mut calls = Vec::new();
+    for _ in 0..50 {
+        for tags in [&["aa", "zz"][..], &["zz", "aa"][..]] {
+            let w = Arc::clone(&w);
+            calls.push(tokio::spawn(async move {
+                w.try_resolve(request(tags, false, fresh_key()))
+                    .await
+                    .map(|_| ())
+            }));
+        }
+    }
+    // Four curators alias aa to zz and promote it back, over and over, each
+    // at the version it last read: a lost compare-and-set is an answer, not
+    // a failure.
+    for _ in 0..4 {
+        let (w, zz, aa) = (Arc::clone(&w), zz.clone(), aa.clone());
+        calls.push(tokio::spawn(async move {
+            for _ in 0..25 {
+                let row = w.row("aa").await;
+                let done = if row.status == ALIAS {
+                    w.promote(&aa, row.version, fresh_key()).await
+                } else {
+                    w.alias(&aa, &zz, row.version, fresh_key()).await
+                };
+                match done {
+                    Ok(_) => {}
+                    Err(e) if e.message().starts_with("VERSION_MISMATCH: ") => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok(())
+        }));
+    }
+    for call in calls {
+        if let Err(e) = call.await.expect("join") {
+            assert!(
+                e.code() == tonic::Code::FailedPrecondition
+                    && e.message().starts_with("VERSION_MISMATCH: "),
+                "only a lost compare-and-set may fail: {e:?}"
+            );
+        }
+    }
+    let broke = deadlocks(&w).await - before;
+    assert_eq!(
+        broke, 0,
+        "the engine broke {broke} deadlock(s): curation and resolution locked in different orders"
+    );
+    assert_eq!(w.usage("aa").await, 101);
+    assert_eq!(w.usage("zz").await, 101);
 }

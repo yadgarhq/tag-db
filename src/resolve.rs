@@ -45,7 +45,8 @@ const PROPOSED: i8 = TagStatus::Proposed as i8;
 const ALIAS: i8 = TagStatus::Alias as i8;
 
 /// Why one attempt failed: a deadlock the loop may retry, or an answer.
-enum Fail {
+/// Curation (`crate::write`) runs the same loop.
+pub(crate) enum Fail {
     Deadlock(sqlx::Error),
     Answer(Status),
 }

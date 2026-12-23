@@ -1,14 +1,10 @@
 //! `TagDbService`: the RPC surface and its instrumentation.
 //!
-//! S4 implements `ResolveTags` (`resolve`) and the three reads `ListTags`,
-//! `BatchGetTags` and `ExpandTags` (`read`). The three curation RPCs are
-//! served, recorded and answered `UNIMPLEMENTED` until S5
-//! (`plans/the-tag-module.md`). What a handler does HERE is read the caller's
-//! deadline, start a `Call`, hand off, and record what came back.
-//!
-//! **A STUB IS RECORDED EVEN THOUGH IT DOES NOTHING.** A call that reaches
-//! this module is a call a dashboard must see, and a caller wired before S5
-//! lands is exactly the one worth noticing (D67).
+//! `ResolveTags` (`resolve`), the three reads `ListTags`, `BatchGetTags` and
+//! `ExpandTags` (`read`, S4), and the three curation RPCs `PromoteTag`,
+//! `AliasTag` and `RetireTag` (`write`, S5; `plans/the-tag-module.md`). What a
+//! handler does HERE is read the caller's deadline, start a `Call`, hand off,
+//! and record what came back (D67).
 
 use sqlx::MySqlPool;
 use tonic::{Request, Response, Status};
@@ -66,31 +62,6 @@ fn envelope<T: prost::Message + std::fmt::Debug>(response: &T, rows: u32) -> Out
         rows,
         ..Default::default()
     }
-}
-
-/// The refusal every curation RPC answers until S5. It names the RPC, so a caller (and
-/// `tests/rpcs.rs`) can tell this module's stub from a server that does not
-/// serve `TagDbService` at all, which answers `UNIMPLEMENTED` too.
-fn not_yet(rpc: &str) -> Status {
-    Status::unimplemented(format!(
-        "TagDbService.{rpc} is not implemented in this tag-db release (curation lands in S5)"
-    ))
-}
-
-/// Start the record, answer the stub refusal, and close the record with it.
-async fn stub<T: prost::Message + std::fmt::Debug>(
-    rpc: &'static str,
-    kind: Kind,
-    scope: &Option<Scope>,
-) -> Result<Response<T>, Status> {
-    let call = Call::start(SERVICE, rpc, kind, tel_scope(scope));
-    call.run(
-        async move { Err::<T, Status>(not_yet(rpc)) },
-        |r| envelope(r, 0),
-        status_name,
-    )
-    .await
-    .map(Response::new)
 }
 
 #[tonic::async_trait]
@@ -163,20 +134,47 @@ impl TagDbService for TagDb {
         &self,
         request: Request<PromoteTagRequest>,
     ) -> Result<Response<PromoteTagResponse>, Status> {
-        stub("PromoteTag", Kind::Write, &request.get_ref().scope).await
+        let deadline = Deadline::of(&request);
+        let req = request.into_inner();
+        let call = Call::start(SERVICE, "PromoteTag", Kind::Write, tel_scope(&req.scope));
+        call.run(
+            async move { self.promote(req, deadline).await },
+            |r| envelope(r, 1),
+            status_name,
+        )
+        .await
+        .map(Response::new)
     }
 
     async fn alias_tag(
         &self,
         request: Request<AliasTagRequest>,
     ) -> Result<Response<AliasTagResponse>, Status> {
-        stub("AliasTag", Kind::Write, &request.get_ref().scope).await
+        let deadline = Deadline::of(&request);
+        let req = request.into_inner();
+        let call = Call::start(SERVICE, "AliasTag", Kind::Write, tel_scope(&req.scope));
+        call.run(
+            async move { self.alias(req, deadline).await },
+            |r| envelope(r, 1),
+            status_name,
+        )
+        .await
+        .map(Response::new)
     }
 
     async fn retire_tag(
         &self,
         request: Request<RetireTagRequest>,
     ) -> Result<Response<RetireTagResponse>, Status> {
-        stub("RetireTag", Kind::Write, &request.get_ref().scope).await
+        let deadline = Deadline::of(&request);
+        let req = request.into_inner();
+        let call = Call::start(SERVICE, "RetireTag", Kind::Write, tel_scope(&req.scope));
+        call.run(
+            async move { self.retire(req, deadline).await },
+            |r| envelope(r, 1),
+            status_name,
+        )
+        .await
+        .map(Response::new)
     }
 }

@@ -39,7 +39,10 @@ fn with_deadline<T>(message: T, timeout: Option<Duration>) -> Request<T> {
     request
 }
 
-/// Every RPC S4 serves, so each acquire site is driven.
+/// Every RPC this module serves, so each acquire site is driven.
+///
+/// The curation calls name distinct, existing rows at their right versions:
+/// `AliasTag(x, x)` is refused before the acquire and would test nothing.
 async fn every_rpc(w: &World, timeout: Option<Duration>) -> Vec<(&'static str, Status, Duration)> {
     let mut seen = Vec::new();
     macro_rules! run {
@@ -86,7 +89,61 @@ async fn every_rpc(w: &World, timeout: Option<Duration>) -> Vec<(&'static str, S
             timeout
         ))
     );
+    let [(_, feedback), (_, decision), (_, agent_prompt), _] = yadgar_tag_db::seed::RESERVED;
+    run!(
+        "PromoteTag",
+        w.db.promote_tag(with_deadline(
+            PromoteTagRequest {
+                idempotency: fresh_key(),
+                scope: scope(),
+                id: decision.into(),
+                expect_version: 1,
+            },
+            timeout
+        ))
+    );
+    run!(
+        "AliasTag",
+        w.db.alias_tag(with_deadline(
+            AliasTagRequest {
+                idempotency: fresh_key(),
+                scope: scope(),
+                id: feedback.into(),
+                canonical_urn: decision.into(),
+                expect_version: 1,
+            },
+            timeout
+        ))
+    );
+    run!(
+        "RetireTag",
+        w.db.retire_tag(with_deadline(
+            RetireTagRequest {
+                idempotency: fresh_key(),
+                scope: scope(),
+                id: agent_prompt.into(),
+                expect_version: 1,
+            },
+            timeout
+        ))
+    );
     seen
+}
+
+/// Every row's `(name, status, version, canonical_urn)`, read on a SEPARATE
+/// pool: the service's own is held.
+async fn rows_of(name: &str) -> Vec<(String, i8, u64, Option<String>)> {
+    let pool = sqlx::mysql::MySqlPoolOptions::new()
+        .max_connections(1)
+        .connect(&format!("{}/{name}", base_dsn()))
+        .await
+        .expect("pool");
+    let rows = sqlx::query_as("SELECT name, status, version, canonical_urn FROM tag ORDER BY name")
+        .fetch_all(&pool)
+        .await
+        .expect("select");
+    pool.close().await;
+    rows
 }
 
 /// Read on a SEPARATE pool: the service's own is held.
@@ -109,6 +166,7 @@ async fn usage_of_decision(name: &str) -> u64 {
 async fn an_exhausted_pool_answers_deadline_exceeded_inside_the_callers_deadline() {
     let name = "tag_db_deadline_exhausted";
     let w = World::exhaustible(name, CEILING).await;
+    let before = rows_of(name).await;
     let _only = w.pool.acquire().await.expect("hold the only connection");
 
     for (rpc, status, elapsed) in every_rpc(&w, Some(CALLER)).await {
@@ -123,6 +181,7 @@ async fn an_exhausted_pool_answers_deadline_exceeded_inside_the_callers_deadline
         );
     }
     assert_eq!(usage_of_decision(name).await, 0, "no usage_count changed");
+    assert_eq!(rows_of(name).await, before, "no row changed");
 }
 
 #[tokio::test]
