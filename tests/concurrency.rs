@@ -6,9 +6,16 @@
 //! mostly queue on the pool and never meet on a row lock.
 //!
 //! A deadlock is retried inside `tag-db` (up to three times, then
-//! `UNAVAILABLE`). These tests assert that every call SUCCEEDS, so a lock
-//! order that deadlocks often enough to exhaust the retries shows up here as
-//! a failed call, and a lost count as a wrong total.
+//! `UNAVAILABLE`), so "every call succeeds" alone could pass against an
+//! unordered loop whose deadlocks the retry absorbs. Each race therefore also
+//! asserts the engine's `Innodb_deadlocks` counter did not move: the lock
+//! order, not the retry, is what keeps these calls apart.
+//!
+//! **THE COUNTER IS GLOBAL TO THE ENGINE**, so the races run one at a time
+//! (the `SERIAL` lock), and the engine must not be shared with another suite
+//! that deadlocks while this one runs. `cargo test` runs test binaries one
+//! after another, so within this repository only this file's own tests
+//! could interleave.
 
 mod support;
 
@@ -17,6 +24,29 @@ use std::sync::Arc;
 use support::*;
 
 const WIDTH: u32 = 16;
+
+/// One race at a time: `Innodb_deadlocks` is engine-wide.
+static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+async fn deadlocks(w: &World) -> u64 {
+    let row: (String, String) = sqlx::query_as("SHOW GLOBAL STATUS LIKE 'Innodb_deadlocks'")
+        .fetch_one(&w.pool)
+        .await
+        .expect("Innodb_deadlocks");
+    row.1.parse().expect("a count")
+}
+
+/// [`race`], asserting the engine broke no deadlock while it ran.
+async fn race_without_deadlocks(w: Arc<World>, batches: &[(&'static [&'static str], usize)]) {
+    let _one_at_a_time = SERIAL.lock().await;
+    let before = deadlocks(&w).await;
+    race(Arc::clone(&w), batches).await;
+    let broke = deadlocks(&w).await - before;
+    assert_eq!(
+        broke, 0,
+        "the engine broke {broke} deadlock(s): the calls did not take their row locks in one order"
+    );
+}
 
 async fn race(w: Arc<World>, batches: &[(&'static [&'static str], usize)]) {
     let mut calls = Vec::new();
@@ -39,7 +69,7 @@ async fn race(w: Arc<World>, batches: &[(&'static [&'static str], usize)]) {
 async fn two_first_sightings_of_one_name_give_one_row_counted_twice() {
     let w = Arc::new(World::with_pool_size("tag_db_conc_race", WIDTH).await);
 
-    race(Arc::clone(&w), &[(&["race"], 2)]).await;
+    race_without_deadlocks(Arc::clone(&w), &[(&["race"], 2)]).await;
 
     let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tag WHERE name = 'race'")
         .fetch_one(&w.pool)
@@ -53,7 +83,7 @@ async fn two_first_sightings_of_one_name_give_one_row_counted_twice() {
 async fn opposite_orders_on_new_names_neither_fail_nor_lose_a_count() {
     let w = Arc::new(World::with_pool_size("tag_db_conc_pq", WIDTH).await);
 
-    race(Arc::clone(&w), &[(&["p", "q"], 50), (&["q", "p"], 50)]).await;
+    race_without_deadlocks(Arc::clone(&w), &[(&["p", "q"], 50), (&["q", "p"], 50)]).await;
 
     assert_eq!(w.usage("p").await, 100);
     assert_eq!(w.usage("q").await, 100);
@@ -65,7 +95,7 @@ async fn opposite_orders_through_a_prefix_neither_fail_nor_lose_a_count() {
     w.seed_tag("a-", CANONICAL, None, true, 0).await;
     w.seed_tag("a-b", CANONICAL, None, false, 0).await;
 
-    race(
+    race_without_deadlocks(
         Arc::clone(&w),
         &[(&["a-b", "a-z"], 50), (&["a-", "a-b"], 50)],
     )
