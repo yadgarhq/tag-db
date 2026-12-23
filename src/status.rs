@@ -6,6 +6,24 @@ use tonic::Status;
 /// The most names one name check reports, so a refusal stays readable.
 const NAMED: usize = 8;
 
+/// The most entries a `ResolveTags` or `ExpandTags` request carries
+/// (`plans/the-tag-module.md`, "Normalisation" step 3: "more than 32 entries,
+/// counted before" duplicates collapse). `tag` refuses first; `tag-db` holds
+/// the same bound as a backstop, before it takes a connection, so an
+/// over-limit request costs the pool nothing and the claim payload stays
+/// sized for 32 names.
+pub const MAX_TAGS: usize = 32; // ADR-0569-EXCEPTION(CB): contract bound, not a knob — the plan states it.
+
+/// Refuse a request of more than [`MAX_TAGS`] entries (`INVALID_ARGUMENT`).
+pub fn check_count(rpc: &str, entries: usize) -> Result<(), Status> {
+    if entries > MAX_TAGS {
+        return Err(Status::invalid_argument(format!(
+            "{rpc} takes at most {MAX_TAGS} tag names, not {entries}"
+        )));
+    }
+    Ok(())
+}
+
 /// An engine error is never returned to the caller verbatim: it carries table
 /// names, column names and sometimes values. Logged here, generic on the wire.
 ///

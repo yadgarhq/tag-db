@@ -27,7 +27,7 @@ const DEFAULT_PAGE: i32 = 50; // ADR-0569-EXCEPTION(CB): contract bound, not a k
 pub const MAX_IDS: usize = 500; // ADR-0569-EXCEPTION(CB): contract bound, not a knob — tag.proto states it.
 
 /// `ExpandTags` takes 1-32 names and answers at most 256 ids per name.
-pub const MAX_NAMES: usize = 32; // ADR-0569-EXCEPTION(CB): contract bound, not a knob — tag.proto states it.
+pub const MAX_NAMES: usize = crate::status::MAX_TAGS;
 pub const MAX_EXPANSION: usize = 256; // ADR-0569-EXCEPTION(CB): contract bound, not a knob — tag.proto states it.
 
 const URN: &str = "yadgar:tag:";

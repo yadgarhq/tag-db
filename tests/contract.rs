@@ -71,3 +71,39 @@ async fn an_empty_request_resolves_to_an_empty_answer() {
     let w = World::fresh("tag_db_contract_empty").await;
     assert!(w.resolve(&[]).await.is_empty());
 }
+
+/// The plan's 32-entry bound ("Normalisation", step 3, counted before
+/// duplicates collapse), enforced here as a backstop to `tag` and BEFORE a
+/// connection is taken: an over-limit request costs the pool nothing.
+#[tokio::test]
+async fn more_than_32_entries_is_refused_before_a_connection_is_taken() {
+    let w = World::exhaustible("tag_db_contract_limit", std::time::Duration::from_secs(10)).await;
+    let only = w.pool.acquire().await.expect("hold the only connection");
+    let names: Vec<String> = (0..33).map(|i| format!("n{i}")).collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+
+    for reject_unknown in [false, true] {
+        let started = std::time::Instant::now();
+        let err = w
+            .try_resolve(request(&names, reject_unknown, fresh_key()))
+            .await
+            .expect_err("33 entries");
+        assert_eq!(err.code(), Code::InvalidArgument, "{err:?}");
+        assert!(err.message().contains("32"), "{}", err.message());
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "the refusal waited on the held pool: it acquired a connection first"
+        );
+    }
+    // Duplicates count: 33 entries naming one tag are still 33 entries.
+    let same = vec!["decision"; 33];
+    let err = w
+        .try_resolve(request(&same, false, fresh_key()))
+        .await
+        .expect_err("33 entries, one name");
+    assert_eq!(err.code(), Code::InvalidArgument);
+
+    drop(only);
+    let got = w.resolve(&names[..32]).await;
+    assert_eq!(got.len(), 32, "32 entries are accepted");
+}

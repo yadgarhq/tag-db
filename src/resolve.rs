@@ -28,7 +28,7 @@ use yadgar_store::idem::{self, Claim, ClaimTable, Claimed, IdemError};
 use crate::pb::yadgar::common::v1::Scope;
 use crate::pb::yadgar::tag::v1::*;
 use crate::service::TagDb;
-use crate::status::{check_names, deadlocked, distinct, internal};
+use crate::status::{check_count, check_names, deadlocked, distinct, internal};
 use crate::txn::{self, Held};
 
 /// The rpc name a claim records, so a key reused for a curation RPC is
@@ -100,6 +100,7 @@ impl TagDb {
         req: ResolveTagsRequest,
         deadline: Deadline,
     ) -> Result<ResolveTagsResponse, Status> {
+        check_count(RESOLVE_TAGS, req.tags.len())?;
         check_names(&req.tags)?;
         let names = distinct(&req.tags);
         let mut held = txn::acquire(&self.pool, deadline).await?;
