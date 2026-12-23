@@ -1,0 +1,220 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "yadgar/tag-db",
+  "$comment": "CLOSURE IS PER CHART (ADR-0850): this schema closes only what tag-db owns \u2014 its own root and every block below. It does not speak for the parent chart, the platform chart, or any other module.\n\nCLOSED (own): image, database (+instance, +instance.storage, +instance.tls, +mariadbOperator, +appPasswordJob), tls, autoscaling (+kedaOperator), topologySpread, networkPolicy (+scrapeFrom). A typo inside any of these, or at the root, is refused at render, naming the key and its JSON path (ledger 990, ADR-0847).\n\nOPEN (bare {}, any subkey passes): `global` \u2014 read by no template in this chart, but forwarded by the parent's coalesced values to every child, so closing it here would refuse the parent's own default render; `resources` and `database.instance.resources` \u2014 Kubernetes ResourceRequirements, read with `toYaml` and never enumerated; `rollingUpdate` \u2014 read with `with .Values.rollingUpdate`, same reason.\n\nEXTRAS (declared though `values.yaml` omits them): `image.digest`, read by `templates/deployment.yaml` \u2014 ci-release rewrites the tag to a digest at package time (D65) and the key is absent from the shipped values; `networkPolicy.scrapeFrom.namespace`, read by `templates/networkpolicy.yaml` \u2014 `values.yaml` ships `scrapeFrom: {}`, and declaring this one key keeps `scrapeFrom` closed rather than leaving it a second open map. `tls.clientCaSecret` and `tls.clientCaSecretKey`, read by `templates/deployment.yaml` only when `tls.enabled` is true and `tls.clientCaSecret` names a Secret \u2014 declared by the B-U5E expand (ADR-0854): `values.yaml` ships neither.\n\nTYPES, TOGGLES AND `required` ARE RENDER CHECKS' JOB (ADR-0847), in `templates/render-checks.yaml` and `templates/scaledobject.yaml` \u2014 this file adds no `type`, `enum` or `required` to any key it did not already carry. The exceptions: `database` keeps `type: object` and `required: [migrationLockTimeoutSeconds, acquireTimeoutSeconds, idleTimeoutSeconds, maxLifetimeSeconds, engineOperatorReserve]`, and each required leaf keeps its own bound \u2014 `migrationLockTimeoutSeconds` is `type: integer, minimum: 1, maximum: 590` (ledger 814, ADR-0837), the bound this file was deliberately open around before ledger 990 closed the rest of the chart; `acquireTimeoutSeconds`, `idleTimeoutSeconds`, `maxLifetimeSeconds` and `engineOperatorReserve` (card C-DB2, ADR-0837, ADR-0849) are each `type: integer, minimum: 1`, and `acquireTimeoutSeconds` alone also carries `maximum: 13` \u2014 below `yadgar-dial`'s 14s `min_request_timeout()`, the lowest request timeout any caller can set (ADR-1006), which `tests/chart_request_deadline.rs` pins. `tls.enabled` NOW carries `type: boolean` and `tls` carries `required: [enabled]` (C-DB1, ADR-0845): the binary has no compiled-in default for LISTEN_TLS_ENABLED any more, so this chart can have none for the value that renders it either. `chart/ci/values.yaml` ships `tls.enabled: true` so every shared gate that lints or renders this chart offline still has a value to coalesce (C-A2). `tls` NOW carries `required: [enabled, clientAuth]` (B-U5, ADR-0854, X-ADR-1): the binary refuses to boot without LISTEN_TLS_CLIENT_AUTH whether or not TLS is on, so the chart has no default for it either, and `chart/ci/values.yaml` ships `clientAuth: \"off\"` beside `enabled`. The root `required` names only `server` (ADR-1006, yaadgaar #327 ruling 3: the three -db charts share one `server` shape, so `server` and `server.limits` are `type: object` and a values set without `server` is refused by the schema). `clientAuth` itself stays UNTYPED (no `enum`, no `type`): a bare `off` reads as false in YAML, and the render check's sentence naming that mistake is the refusal an adopter should meet, which an enum would pre-empt (ADR-0847).",
+  "properties": {
+    "image": {
+      "properties": {
+        "repository": {},
+        "tag": {},
+        "digest": {}
+      },
+      "additionalProperties": false
+    },
+    "replicaCount": {},
+    "resources": {},
+    "database": {
+      "properties": {
+        "host": {},
+        "port": {},
+        "name": {},
+        "user": {},
+        "passwordSecret": {},
+        "sslMode": {},
+        "sslCaSecret": {},
+        "sslCaSecretKey": {},
+        "maxConnections": {},
+        "engineMaxConnections": {},
+        "engineOperatorReserve": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100000,
+          "description": "Connections of engineMaxConnections this pool's own arithmetic leaves untouched, so a non-admin operator can still connect when every replica's pool is full. Rendered as DB_ENGINE_OPERATOR_RESERVE and read with no fallback (ADR-0849). Minimum 1: yadgar-store refuses a zero reserve at boot. Maximum 100000: MariaDB's own ceiling for max_connections, and the reserve sits inside it."
+        },
+        "acquireTimeoutSeconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 13,
+          "description": "Seconds the pool waits for a free connection before failing. Rendered as DB_ACQUIRE_TIMEOUT_SECONDS and read with no fallback (ADR-0837). Maximum 13 (ADR-1006): below the lowest request timeout any caller can set on its yadgar-dial client (min_request_timeout, 14s, also ADR-1006's default for the caller's chart), so this pool's own wait always fails before the caller's whole request deadline; see tests/chart_request_deadline.rs."
+        },
+        "idleTimeoutSeconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 31536000,
+          "description": "Seconds an idle connection is kept before the pool closes it. Rendered as DB_IDLE_TIMEOUT_SECONDS and read with no fallback (ADR-0837). Maximum 31536000 (one year): the largest wait_timeout MariaDB accepts, so a longer pool setting has no effect."
+        },
+        "maxLifetimeSeconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 31536000,
+          "description": "Seconds at which a connection is retired however busy it is. Rendered as DB_MAX_LIFETIME_SECONDS and read with no fallback (ADR-0837). Maximum 31536000: a one-year cap that keeps the value in a sane range."
+        },
+        "migrationLockTimeoutSeconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 590,
+          "description": "Seconds a replica waits for another one's migration before failing its boot. Rendered as DB_MIGRATION_LOCK_TIMEOUT_SECONDS and read with no fallback. Minimum 1: GET_LOCK with 0 never waits and with a negative wait never takes the lock. Maximum 590: see chart/values.yaml."
+        },
+        "create": {},
+        "createAppAccount": {},
+        "appUser": {},
+        "appPasswordSecret": {},
+        "appPasswordJob": {
+          "properties": {
+            "image": {}
+          },
+          "additionalProperties": false
+        },
+        "mariadbOperator": {
+          "properties": {
+            "apiVersion": {}
+          },
+          "additionalProperties": false
+        },
+        "instance": {
+          "properties": {
+            "image": {},
+            "replicas": {},
+            "tls": {
+              "properties": {
+                "enabled": {},
+                "required": {}
+              },
+              "additionalProperties": false
+            },
+            "storage": {
+              "properties": {
+                "size": {},
+                "className": {}
+              },
+              "additionalProperties": false
+            },
+            "rootPasswordSecret": {},
+            "resources": {}
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false,
+      "type": "object",
+      "required": [
+        "migrationLockTimeoutSeconds",
+        "acquireTimeoutSeconds",
+        "idleTimeoutSeconds",
+        "maxLifetimeSeconds",
+        "engineOperatorReserve"
+      ]
+    },
+    "tls": {
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "certSecret": {},
+        "certSecretKey": {},
+        "keySecretKey": {},
+        "clientAuth": {},
+        "clientCaSecret": {},
+        "clientCaSecretKey": {}
+      },
+      "additionalProperties": false,
+      "required": ["enabled", "clientAuth"]
+    },
+    "server": {
+      "type": "object",
+      "properties": {
+        "limits": {
+          "type": "object",
+          "properties": {
+            "maxConcurrentStreams": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 10000,
+              "description": "HTTP/2 streams one connection may have open at once. Rendered as LISTEN_MAX_CONCURRENT_STREAMS and read with no fallback (ADR-1006). Range 1..10000, the same as yadgar-lifecycle's ServerLimits."
+            },
+            "keepaliveIntervalSeconds": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 3600,
+              "description": "Seconds between HTTP/2 keepalive PINGs on an idle connection. Rendered as LISTEN_KEEPALIVE_INTERVAL_SECS and read with no fallback (ADR-1006). Range 1..3600, the same as yadgar-lifecycle's ServerLimits."
+            },
+            "keepaliveTimeoutSeconds": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 600,
+              "description": "Seconds to wait for a keepalive PING's answer before dropping the connection; must also be below keepaliveIntervalSeconds, which templates/render-checks.yaml refuses because a schema cannot express it. Rendered as LISTEN_KEEPALIVE_TIMEOUT_SECS and read with no fallback (ADR-1006). Range 1..600, the same as yadgar-lifecycle's ServerLimits."
+            },
+            "maxHeaderListBytes": {
+              "type": "integer",
+              "minimum": 1024,
+              "maximum": 1048576,
+              "description": "Largest HTTP/2 header list a request may carry, in bytes. Rendered as LISTEN_MAX_HEADER_LIST_BYTES and read with no fallback (ADR-1006). Range 1024..1048576, the same as yadgar-lifecycle's ServerLimits."
+            },
+            "maxConnectionAgeSeconds": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 86400,
+              "description": "Seconds a connection lives before the server sends GOAWAY. Rendered as LISTEN_MAX_CONNECTION_AGE_SECS and read with no fallback by yadgar-lifecycle v0.4.0 and later (ADR-1006); older releases ignore it. Range 1..86400, pinned by tests/chart_server_limits.rs."
+            }
+          },
+          "additionalProperties": false,
+          "type": "object",
+          "required": [
+            "maxConcurrentStreams",
+            "keepaliveIntervalSeconds",
+            "keepaliveTimeoutSeconds",
+            "maxHeaderListBytes",
+            "maxConnectionAgeSeconds"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "type": "object",
+      "required": ["limits"]
+    },
+    "autoscaling": {
+      "properties": {
+        "enabled": {},
+        "kedaOperator": {
+          "properties": {
+            "apiVersion": {}
+          },
+          "additionalProperties": false
+        },
+        "minReplicas": {},
+        "maxReplicas": {},
+        "threshold": {},
+        "prometheusAddress": {}
+      },
+      "additionalProperties": false
+    },
+    "preStopSleepSeconds": {},
+    "terminationGracePeriodSeconds": {},
+    "rollingUpdate": {},
+    "topologySpread": {
+      "properties": {
+        "enabled": {},
+        "maxSkew": {},
+        "topologyKey": {},
+        "whenUnsatisfiable": {}
+      },
+      "additionalProperties": false
+    },
+    "networkPolicy": {
+      "properties": {
+        "enabled": {},
+        "clients": {},
+        "scrapeFrom": {
+          "properties": {
+            "namespace": {}
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "global": {}
+  },
+  "required": ["server"],
+  "additionalProperties": false
+}

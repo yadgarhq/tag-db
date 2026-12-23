@@ -1,0 +1,137 @@
+[package]
+name = "yadgar-tag-db"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.100.1"
+license = "Apache-2.0"
+description = "The tag module's -db twin: the only writer of the tag vocabulary, serving TagDbService over gRPC."
+
+[dependencies]
+# Pinned by RELEASE TAG, not by branch. store now publishes versions, and a
+# published tag never moves in this organisation — a correction is a new tag —
+# so `v0.2.0` names exactly one commit for as long as it exists, and Cargo.lock
+# records the revision it resolved to. A branch is the moving target this
+# refuses, the same reasoning that pins images by digest (D61) and actions by
+# SHA (D62). Bumped deliberately, never drifting underneath a build.
+#
+# `v0.2.0` REFUSES `verify_ca` AT BOOT — a minor bump pre-1.0 because it removes
+# a value the configuration used to take. The mode named a check sqlx does not
+# perform: it accepted any publicly-trusted certificate for any name. Nothing in
+# this estate runs it, so the refusal changes no deployment; `verify_identity`
+# is the mode that binds the connection to the engine it names.
+#
+# `v0.4.0` DELETES THE LAST FOUR COMPILED-IN `PoolConfig` DEFAULTS (ADR-0837,
+# ADR-0849, card C-S1): `acquire_timeout`, `idle_timeout` and `max_lifetime`
+# replace sqlx's own 30s/600s/1800s, and `operator_reserve` replaces the `5`
+# this crate's headroom check used to hard-code. `boot::pool_config` below
+# now reads all four from the environment with no fallback, the same shape
+# every other knob here already takes.
+# `v0.8.12` CARRIES WHAT S3 NEEDS: the idempotency claim unit (`idem`, S1,
+# ADR-1620), whose column contract `tag_write` follows, and `SYSTEM_USER_ID`
+# (S1b, ADR-1623, ADR-1795), the owner of every seeded row.
+yadgar-store = { git = "https://github.com/yadgarhq/store.git", tag = "v0.8.12" }
+# In tonic 0.14 prost codegen moved out to tonic-prost; there is no "prost"
+# feature on tonic itself.
+tonic = { version = "0.14", default-features = false, features = [
+  "codegen",
+  "router",
+  "server",
+  "transport",
+  # `tls-ring`, NOT `tls-aws-lc`. aws-lc-rs needs cmake and a C toolchain, and
+  # this binary builds for x86_64-unknown-linux-musl (D63). It is also the
+  # provider sqlx already uses here — `tls-rustls-ring` below — so there is one
+  # crypto provider in this tree rather than two.
+  #
+  # It adds no crate: `ring` has been in the lock file since sqlx arrived. This
+  # module served plain HTTP/2 until now because nothing in the estate could
+  # speak TLS to it; the flag is opt-in and off, so it still does by default.
+  "tls-ring",
+] }
+tonic-prost = "0.14"
+prost = "0.14"
+prost-types = "0.14"
+# The shared instrumentation seam (D67), pinned by release tag like every in-org crate.
+yadgar-telemetry = { git = "https://github.com/yadgarhq/telemetry.git", tag = "v0.2.22", features = ["grpc"] }
+# WHICH SIGNALS END THIS PROCESS, decided once for the estate rather than once
+# per repository (ADR-0526's pin, D19's rule). `boot::shutdown` was the fifth
+# copy of one function and the only one that did not match the other four, which
+# is how a duplicated decision drifts.
+#
+# ALL THREE UNITS, AND THEY ARE ONE UNIT. `rotate::watch` and `shutdown` are the
+# two arms of one `select!`, and whichever wins, `drain_within` bounds what
+# follows. This manifest used to carry `default-features = false`, which compiled
+# `rotate` out, on the reasoning that nothing here ends the serving future on its
+# own — true of the drain, and never true of the certificate.
+#
+# TAKING THE WATCHER BACK COSTS THE CERTIFICATE-PARSING TREE: `x509-parser` over
+# `asn1-rs`, `der-parser`, `oid-registry` and `nom`, plus `sha2` and the
+# `metrics` facade. The dependency subtree of this crate goes from 20 to 58
+# packages, which is what the original flag was buying. It buys the wrong thing:
+# `tag-db-tls` expires 2026-12-01T19:35:07Z, cert-manager renews it, and a
+# process that read its leaf once at boot presents the old one until something
+# restarts it. See `src/rotate.rs`.
+#
+# THE DRAIN BUDGET COMES WITH IT, NOT AFTER IT. tokio never unregisters a libc
+# signal handler, so once the rotation arm wins the `select!` a later SIGTERM is
+# swallowed and only SIGKILL remains — the watcher WITHOUT `drain_within` is the
+# bug, not half the fix.
+#
+# `serve-tls` IS THE LISTENER'S TRANSPORT, LIFTED (ADR-0846, card B-U5). The
+# local `ServeTls` copy is gone: `yadgar_lifecycle::serve_tls::ServerTls` reads
+# LISTEN_TLS_ENABLED and LISTEN_TLS_CLIENT_AUTH with no default (ADR-0845,
+# ADR-0854) and verifies a client certificate against
+# LISTEN_TLS_CLIENT_CA_FILE when the mode is `optional` or `required`. Default
+# features stay on: `rotate` is the watcher above.
+yadgar-lifecycle = { git = "https://github.com/yadgarhq/lifecycle.git", tag = "v0.4.5", features = [
+  "serve-tls",
+] }
+sqlx = { version = "0.9", default-features = false, features = [
+  "json",
+  "runtime-tokio",
+  "tls-rustls-ring",
+  "mysql",
+  "macros",
+] }
+# NO `signal` FEATURE. It was here for `boot::shutdown`'s own `signal::unix`
+# calls, and those are `yadgar-lifecycle`'s now — that crate declares the feature
+# it needs. Cargo features are additive, so the built tree is unchanged; what is
+# removed is a manifest line claiming this crate handles signals itself.
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+
+[build-dependencies]
+tonic-prost-build = "0.14"
+
+[dev-dependencies]
+# `tests/chart_request_deadline.rs` reads `min_request_timeout()` back, to hold
+# the chart's acquire ceiling below the lowest request timeout a caller can
+# set (ADR-1006). The deadline-bounded acquire (ADR-1019) arrives with the first
+# RPC that touches the engine (S4); until then nothing shipped links dial.
+yadgar-dial = { git = "https://github.com/yadgarhq/dial.git", tag = "v0.2.39" }
+# The seed test recomputes each seeded id as UUIDv5 over the tag namespace and
+# the name (D35, D86), so the literals in the migration are checked, not trusted.
+uuid = { version = "1", features = ["v5"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+# `tests/serve_tls.rs` proves the serving transport with REAL handshakes, so it
+# needs a gRPC CLIENT to handshake with — which the shipped binary has no use
+# for, since this module only ever answers. A dev-dependency's features do not
+# reach anything that links this crate, so the shipped tree is unchanged.
+tonic = { version = "0.14", default-features = false, features = ["channel"] }
+# `TcpListenerStream` is what lets a listener be BOUND before it is served:
+# picking a port and reopening it leaves a window in which something else can
+# take it, and the rig binds one port on two addresses. Already in the lock file
+# by way of tokio, so this adds no crate to the dependency graph.
+tokio-stream = { version = "0.1", features = ["net"] }
+# Certificates are MINTED PER RUN rather than checked in: a fixture key in the
+# repository is a secret in the repository, and it expires on a date nobody is
+# watching. Same crate and same features yadgar-dial uses for the client half of
+# this seam.
+rcgen = { version = "0.14", default-features = false, features = ["pem", "ring"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }

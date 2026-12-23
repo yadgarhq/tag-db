@@ -1,0 +1,623 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Chart.Name }}
+  labels:
+    app: {{ .Chart.Name }}
+spec:
+  {{- if not .Values.autoscaling.enabled }}
+  # OMITTED ENTIRELY WHEN KEDA OWNS THE COUNT, and that guard is the whole point
+  # of the condition. KEDA drives a ScaledObject through an HPA, which writes
+  # `spec.replicas` on this Deployment; Argo runs with `selfHeal: true` and no
+  # `ignoreDifferences` for this field, so a rendered `replicas:` is a value Argo
+  # keeps restoring and the autoscaler keeps overwriting. That is not a snap on
+  # each upgrade — it is a CONTINUOUS revert loop, in which a scale-up is undone
+  # within a sync interval and the load that caused it is served by
+  # `replicaCount` pods.
+  #
+  # Rendering nothing hands the field to the HPA, which is what `minReplicas`
+  # exists to floor. `replicaCount` still applies to every deployment that has
+  # not enabled autoscaling, which is the chart's own default (D80).
+  replicas: {{ .Values.replicaCount | int64 }}
+  {{- end }}
+  {{- with .Values.rollingUpdate }}
+  # THE ROLL'S SHAPE, WRITTEN OUT BECAUSE THE DEFAULT IS COUNT-DEPENDENT
+  # (ledger 691). Kubernetes defaults both `maxUnavailable` and `maxSurge` to
+  # 25%, and it stores the PERCENTAGE rather than a resolved integer: the
+  # controller resolves it against the LIVE replica count at every roll,
+  # rounding `maxUnavailable` down and `maxSurge` up.
+  #
+  # AT THIS CHART'S OWN DEFAULT THIS CHANGES NOTHING, and the diff must not be
+  # read as if it did. 25% of `replicaCount: 2` is 0.5, which is already 0 down
+  # and 1 up. Checked against the live objects rather than assumed: every yadgar
+  # Deployment in the reference cluster stores `25%`/`25%` today and therefore
+  # already rolls at 0/1.
+  #
+  # WHAT IT CHANGES IS THAT THE GUARANTEE SURVIVES A COUNT CHANGE. `autoscaling`
+  # hands the count to KEDA up to `maxReplicas`, and at 6 that same 25% resolves
+  # to `maxUnavailable: 1` — a roll under load then runs a replica short,
+  # silently, because nobody ever wrote a number. This is ledger 606's argument
+  # about `failureThreshold` applied to the other inherited default in this
+  # file: the defect was never the value, it was that `git grep strategy` could
+  # not find it.
+  #
+  # THE SURGE POD IS SCHEDULABLE. It is three pods against two schedulable nodes
+  # in the reference cluster — three kind nodes, the control plane carrying
+  # `node-role.kubernetes.io/control-plane:NoSchedule` — at a 50m CPU request,
+  # and `topologySpreadConstraints` below is `ScheduleAnyway` precisely so that
+  # third pod is never the one that stalls the roll.
+  #
+  # `rollingUpdate: {}` in an operator's values renders nothing here and returns
+  # the field to the count-dependent default described above.
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: {{- toYaml . | nindent 6 }}
+  {{- end }}
+  selector:
+    matchLabels:
+      app: {{ .Chart.Name }}
+  template:
+    metadata:
+      labels:
+        app: {{ .Chart.Name }}
+      annotations:
+        # OPT-IN scraping. Prometheus discovers pods by this annotation rather
+        # than from a static list, so a new module is scraped by declaring itself
+        # rather than by someone remembering to add it centrally (D62's shape).
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9090"
+    spec:
+      # ITS OWN, rather than the namespace's `default` (ledger 511). Every pod
+      # gets a ServiceAccount whether or not anybody names one, so the choice is
+      # never "an identity or none" — it is "an identity this workload owns, or
+      # the one every unnamed workload in the namespace shares". A shared identity
+      # cannot be granted a permission without granting it to all of them.
+      serviceAccountName: {{ .Chart.Name }}
+      # NO KUBERNETES API TOKEN IN THE POD. `tag-db` calls no Kubernetes API: it
+      # serves gRPC and reads its configuration from environment variables and
+      # mounted files. Mounting a token it does not use hands a credential to
+      # anything that reaches the filesystem.
+      #
+      # Set here as well as on the ServiceAccount because the pod spec wins
+      # where the two disagree, and the pod spec is what a reader of this file
+      # sees.
+      automountServiceAccountToken: false
+      # POD-level, and distinct from the container block below. Setting only the
+      # container context leaves the pod admitting root — runAsNonRoot is the
+      # assertion that actually refuses an image which would run as one, rather
+      # than trusting the Containerfile to have said so.
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      {{- /* The rendered comment below says `0` renders nothing and that "kill instantly" cannot be spelled. That holds for the NUMBER 0 only: `with` passes the STRING "0", which would render `terminationGracePeriodSeconds: 0`, so `render-checks.yaml` refuses that string by name (yaadgaar 639). */}}
+      {{- with .Values.terminationGracePeriodSeconds }}
+      # 35 = 5 + 25 + 5, AND EVERY TERM IS SOMEBODY ELSE'S NUMBER (ledger 690).
+      # This is ONE budget covering BOTH halves of a pod's death, which is what
+      # makes the arithmetic non-obvious: kubelet runs the `preStop` handler
+      # first and sends SIGTERM only afterwards, and the clock does not restart
+      # in between. So this must cover the sleep below PLUS the drain after it.
+      #
+      #    5  the `preStop` sleep on the container below.
+      #   25  `yadgar_lifecycle::DRAIN_BUDGET` (lifecycle/src/drain.rs) — the
+      #       longest `drain_within` lets the serving future run once shutdown
+      #       has been asked for. A constant, deliberately, and not a number
+      #       this chart is allowed to set.
+      #    5  the slack that same constant's docstring reserves "to log and
+      #       exit".
+      #
+      # WHY NOT LEAVE IT AT THE INHERITED 30. 30 was exactly enough while nothing
+      # ran before SIGTERM: 30 - 25 is that 5s of slack and not one second more.
+      # A 5s `preStop` spends the whole of it and leaves a 25s budget inside a
+      # 25s window, so the first drain that actually used its budget would meet
+      # SIGKILL at the instant it overran — the one outcome `DRAIN_BUDGET`
+      # exists to make unreachable. Adding the hook without moving this number
+      # would have been strictly worse than adding neither.
+      #
+      # THE RELATIONSHIP IS NOW ASSERTABLE, WHICH IT WAS NOT. `DRAIN_BUDGET`'s
+      # docstring says "no chart in this estate sets or exposes it, so there is
+      # no rendered value to assert against and the relationship is stated here
+      # rather than faked as a test". This line is that rendered value. The rule
+      # that docstring states still holds and points the other way: "a
+      # deployment that lowers the grace period below 30s must lower this with
+      # it" — 35 does not lower it.
+      #
+      # `0` RENDERS NOTHING rather than rendering `0`, and the asymmetry is
+      # deliberate: a literal 0 is an immediate SIGKILL with no drain at all.
+      # Set 0 to return the field to kubelet's 30s default. There is no way to
+      # spell "kill instantly" through this chart.
+      terminationGracePeriodSeconds: {{ . | int64 }}
+      {{- end }}
+      {{- if .Values.topologySpread.enabled }}
+      # HOSTNAME IS THE ONLY AXIS THERE IS, AND `ScheduleAnyway` IS THE ONLY SAFE
+      # STRENGTH (ledger 691). Measured on the reference cluster rather than
+      # assumed: three kind nodes, not one of them carrying a
+      # `topology.kubernetes.io/zone` or `/region` label, and the control plane
+      # tainted `node-role.kubernetes.io/control-plane:NoSchedule` — two
+      # schedulable nodes for two replicas.
+      #
+      # `DoNotSchedule` WOULD HANG EVERY ROLL, and that is the whole reason this
+      # says otherwise. `maxSurge: 1` puts three pods on those two nodes for the
+      # length of a roll, which is a skew of 2 against `maxSkew: 1`; a required
+      # constraint leaves the surge pod Pending, and with `maxUnavailable: 0` the
+      # rollout then neither proceeds nor fails. It hangs, with no error — D68's
+      # failure mode wearing a different field's name.
+      #
+      # THE SELECTOR IS THIS TEMPLATE'S, NEVER THE OPERATOR'S, which is why only
+      # the three scalars live in `values.yaml`. It is `app: {{ .Chart.Name }}`
+      # — the label this Deployment actually sets, and the one the
+      # PodDisruptionBudget already selects on. A `labelSelector` that matches no
+      # pod is a field that does nothing for the rest of the chart's life, and
+      # neither `helm template` nor `helm lint --strict` will say a word about
+      # it.
+      #
+      # NO `affinity` BESIDE THIS, DELIBERATELY. A preferred `podAntiAffinity` on
+      # the same label and the same topology key is this same control spelled a
+      # second way, and two knobs for one decision is how they come to disagree.
+      # Ledger 691's `affinity` is declined rather than added.
+      topologySpreadConstraints:
+        - maxSkew: {{ .Values.topologySpread.maxSkew | int64 }}
+          topologyKey: {{ .Values.topologySpread.topologyKey }}
+          whenUnsatisfiable: {{ .Values.topologySpread.whenUnsatisfiable }}
+          labelSelector:
+            matchLabels:
+              app: {{ .Chart.Name }}
+      {{- end }}
+      containers:
+        - name: {{ .Chart.Name }}
+          # A published chart carries image.digest and no tag (D65, D61).
+          image: "{{ .Values.image.repository }}{{ if .Values.image.digest }}@{{ .Values.image.digest }}{{ else }}:{{ .Values.image.tag }}{{ end }}"
+          # EXPLICIT, because the implicit default flips with the tag form and
+          # this chart uses both. In git the image is a moving tag (D65), and a
+          # moving tag with IfNotPresent means a node serves whatever it cached
+          # first — forever, silently, while the deployment looks current.
+          #
+          # Kubernetes defaults to Always only when the tag is literally `latest`,
+          # so the published chart's digest form defaults to IfNotPresent — and a
+          # Deployment created from one and later pointed at the other keeps the
+          # old policy. That is how a cluster ends up running a build nobody
+          # shipped, which is exactly what happened here.
+          #
+          # Always is correct for both forms: a digest that is already present is
+          # not re-downloaded, so this costs nothing where the digest is pinned.
+          imagePullPolicy: Always
+          ports:
+            - name: grpc
+              containerPort: 50051
+          env:
+            # THE THREE KNOBS THE BINARY GAINED A REQUIREMENT FOR (ADR-0569).
+            # None of them was rendered before, because each had a compiled-in
+            # default behind it; the defaults are deleted, so a pod without these
+            # lines refuses to start naming the variable. They are rendered as
+            # LITERALS rather than as chart values deliberately — nothing about a
+            # deployment makes them per-installation, and a value with no reason
+            # to vary is a knob this chart has no business inventing.
+            #
+            # `50051` IS THE `containerPort` ABOVE, said twice. Kubernetes needs
+            # it in the port declaration for the Service and the readiness probe
+            # to name; the process needs it to bind. Nothing in Kubernetes
+            # connects the two, so changing one alone gives a pod listening
+            # somewhere the probe never looks.
+            - name: LISTEN
+              value: "0.0.0.0:50051"
+            # `9090` IS THE `prometheus.io/port` ANNOTATION, said twice, and the
+            # same coupling: the annotation tells Prometheus where to scrape and
+            # this tells the process where to export. A change to one is a change
+            # to both.
+            - name: METRICS_LISTEN
+              value: "0.0.0.0:9090"
+            # `/var/run/secrets/tag-db` IS THE `db-password` VOLUME MOUNT below,
+            # said twice — a directory the kubelet mounts and a path the process
+            # opens, with nothing in Kubernetes relating them.
+            #
+            # THE `password` BASENAME IS NOT THIS CHART'S TO CHOOSE. The volume
+            # mounts the Secret whole, with no `items:`, so each KEY inside
+            # `database.passwordSecret` becomes a file of that name. This value
+            # names the key `password`; a Secret storing the credential under any
+            # other key needs this path changed to match it.
+            - name: DB_PASSWORD_FILE
+              value: "/var/run/secrets/tag-db/password"
+            - name: DB_HOST
+              value: {{ .Values.database.host | quote }}
+            - name: DB_PORT
+              value: {{ .Values.database.port | int64 | quote }}
+            - name: DB_NAME
+              value: {{ .Values.database.name | quote }}
+            - name: DB_USER
+              value: {{ .Values.database.user | quote }}
+            # ONE ssl-mode for BOTH connections the pod opens: D7's boot probe
+            # and the serving pool. They used to be described separately, and
+            # the probe's description carried no ssl-mode at all — so it ran on
+            # sqlx's `preferred` default, which falls back to an unencrypted
+            # connection, while the pool beside it required TLS.
+            #
+            # There is deliberately no DB_REQUIRE_TLS here. The binary REFUSES
+            # to boot when that key is set, rather than ignoring an operator who
+            # used it to ask for a transport guarantee it can no longer give.
+            - name: DB_SSL_MODE
+              value: {{ .Values.database.sslMode | quote }}
+            {{- if .Values.database.sslCaSecret }}
+            # THE AUTHORITY the two verifying modes check the engine against, and
+            # the half a mode alone is not. RENDERED ONLY WHEN A SECRET IS NAMED,
+            # so a deployment on `required` — the default, which checks no
+            # certificate — sends the binary nothing and behaves as before.
+            #
+            # A PATH, never a PEM (D80), and the binary treats an empty value as
+            # no authority rather than as a path it must open. That matters here:
+            # Helm renders an unset value as "", so a variable rendered
+            # unconditionally would fail the boot of every deployment that never
+            # asked for verification.
+            - name: DB_SSL_CA_FILE
+              value: /var/run/config/engine-ca/ca.pem
+            {{- end }}
+            # D4's arithmetic, both halves of it. The binary refuses to boot
+            # when maxConnections x REPLICAS exceeds the engine's ceiling less
+            # the reserve below, so an engine with a smaller ceiling than stock
+            # MariaDB's 151 needs all four to be settable.
+            - name: DB_MAX_CONNECTIONS
+              value: {{ .Values.database.maxConnections | int64 | quote }}
+            - name: DB_ENGINE_MAX_CONNECTIONS
+              value: {{ .Values.database.engineMaxConnections | int64 | quote }}
+            # THE RESERVE ITSELF (ADR-0849, card C-DB2). No default behind it
+            # in the binary any more: `yadgar-store` v0.4.0 deleted the `5` it
+            # used to compile in, so this chart is the only place it is stated.
+            - name: DB_ENGINE_OPERATOR_RESERVE
+              value: {{ .Values.database.engineOperatorReserve | int64 | quote }}
+            # THE POOL'S OWN DURATIONS (ADR-0837, card C-DB2). No default
+            # behind any of the three in the binary either: `yadgar-store`
+            # v0.4.0 deleted sqlx's own 30s/600s/1800s.
+            - name: DB_ACQUIRE_TIMEOUT_SECONDS
+              value: {{ .Values.database.acquireTimeoutSeconds | int64 | quote }}
+            - name: DB_IDLE_TIMEOUT_SECONDS
+              value: {{ .Values.database.idleTimeoutSeconds | int64 | quote }}
+            - name: DB_MAX_LIFETIME_SECONDS
+              value: {{ .Values.database.maxLifetimeSeconds | int64 | quote }}
+            # The migration lock's wait (ledger 814). No default behind it in the
+            # binary; values.yaml carries the bound and its arithmetic.
+            - name: DB_MIGRATION_LOCK_TIMEOUT_SECONDS
+              value: {{ .Values.database.migrationLockTimeoutSeconds | int64 | quote }}
+            # THE NUMBER THE AUTOSCALER MAY REACH, not the number running now.
+            # It is the multiplier in the headroom check above, so wiring
+            # replicaCount while KEDA scales to autoscaling.maxReplicas would
+            # check the arithmetic against a count the autoscaler exceeds. Same
+            # expression as gateway's YADGAR_MAX_REPLICAS, for the same reason.
+            - name: REPLICAS
+              value: {{ if .Values.autoscaling.enabled }}{{ .Values.autoscaling.maxReplicas | int64 | quote }}{{ else }}{{ .Values.replicaCount | int64 | quote }}{{ end }}
+            # THE HOP INTO THIS POD, which DB_SSL_MODE above says nothing about:
+            # that one describes the connection out to the engine.
+            #
+            # RENDERED UNCONDITIONALLY, NEVER BEHIND `tls.enabled` (ADR-0845,
+            # C-DB1). The binary refuses to boot when LISTEN_TLS_ENABLED is
+            # absent or empty rather than defaulting to cleartext, so a chart
+            # that withheld this variable under an `if` would leave every
+            # deployment that has not cut over refusing to boot instead of
+            # serving in cleartext as before. `templates/render-checks.yaml`
+            # (K-1) is this value's named refusal; the `kindIs "map"` guard
+            # here only keeps a malformed `tls` from raising a bare Go
+            # template error before that refusal is reached — the same
+            # defence `templates/scaledobject.yaml` carries for
+            # `autoscaling.enabled`.
+            - name: LISTEN_TLS_ENABLED
+              value: {{ ternary "1" "0" (and (kindIs "map" .Values.tls) .Values.tls.enabled) | quote }}
+            {{- if and (kindIs "map" .Values.tls) .Values.tls.enabled }}
+            # PATHS, never an issuer-specific resource (D80). Two of them,
+            # because a certificate and its key are two files — and naming them
+            # separately is what lets the binary say WHICH of the two was missing
+            # when only half of a Secret mounted.
+            - name: LISTEN_TLS_CERT_FILE
+              value: /var/run/config/serving-cert/tls.crt
+            - name: LISTEN_TLS_KEY_FILE
+              value: /var/run/config/serving-cert/tls.key
+            {{- end }}
+            {{- if kindIs "map" .Values.tls }}
+            # HOW THIS LISTENER VERIFIES ITS CALLERS (ADR-0854, card B-U5),
+            # RENDERED UNCONDITIONALLY, NEVER BEHIND `tls.enabled`, for the
+            # reason LISTEN_TLS_ENABLED is: the binary refuses to boot without
+            # it whether or not TLS is on, so a cleartext pod needs `off`
+            # stated rather than omitted. `templates/render-checks.yaml`
+            # refuses an absent, non-string or unknown `tls.clientAuth`, and a
+            # verifying mode with no TLS or no client CA, before this renders.
+            - name: LISTEN_TLS_CLIENT_AUTH
+              value: {{ .Values.tls.clientAuth | quote }}
+            {{- end }}
+            {{- if and (kindIs "map" .Values.tls) .Values.tls.enabled .Values.tls.clientCaSecret }}
+            # THE AUTHORITY this listener checks a CLIENT certificate against
+            # when `tls.clientAuth` is `optional` or `required`; beside `off`
+            # the binary drops it with a warning. A PATH, never a PEM (D80), mounted
+            # from its own Secret rather than `tls.certSecret`'s: the CA that
+            # signs the callers' certificates is not necessarily the one that
+            # signs this pod's own. TRUTHINESS, not `hasKey`: an empty
+            # `clientCaSecret` names no Secret, the same rule
+            # `database.sslCaSecret` already follows below.
+            - name: LISTEN_TLS_CLIENT_CA_FILE
+              value: /var/run/config/client-ca/ca.crt
+            {{- end }}
+            # THE LISTENER'S PROTOCOL LIMITS (ADR-1006, yaadgaar #218), RENDERED
+            # FROM `server.limits` AND NOWHERE ELSE. The binary reads all five
+            # with no default and refuses to boot when one is absent, not a
+            # whole number or out of range, so nothing here sits behind an `if`.
+            # `quote` because env values are strings. The schema bounds each
+            # number; `templates/render-checks.yaml` refuses a keepalive timeout
+            # that is not below its interval.
+            - name: LISTEN_MAX_CONCURRENT_STREAMS
+              value: {{ .Values.server.limits.maxConcurrentStreams | int64 | quote }}
+            - name: LISTEN_KEEPALIVE_INTERVAL_SECS
+              value: {{ .Values.server.limits.keepaliveIntervalSeconds | int64 | quote }}
+            - name: LISTEN_KEEPALIVE_TIMEOUT_SECS
+              value: {{ .Values.server.limits.keepaliveTimeoutSeconds | int64 | quote }}
+            - name: LISTEN_MAX_HEADER_LIST_BYTES
+              value: {{ .Values.server.limits.maxHeaderListBytes | int64 | quote }}
+            - name: LISTEN_MAX_CONNECTION_AGE_SECS
+              value: {{ .Values.server.limits.maxConnectionAgeSeconds | int64 | quote }}
+          volumeMounts:
+            # THE CONFIGURATION REPOSITORY'S SHARED CONFIGMAP (ADR-0569,
+            # ADR-0570, step 2a): the knobs every service reads.
+            #
+            # A DIRECTORY, NEVER `subPath`. A subPath mount is copied once at
+            # container start and kubelet never updates it, so the file would be
+            # frozen for the life of the pod while the ConfigMap moved underneath
+            # it — the rotation watcher would see nothing and an edited knob
+            # would silently never take effect.
+            #
+            # NO `optional: true`, unlike every Secret mount below. The default,
+            # `false`, is what makes kubelet refuse to start this pod at all
+            # while `shared` is absent — `ContainerCreating` naming the missing
+            # ConfigMap — rather than starting it with an empty directory the
+            # binary would then refuse to read from anyway (ScheduleError::Absent).
+            - name: config-shared
+              mountPath: /etc/yadgar/config/shared
+              readOnly: true
+            # THE OTHER HALF OF `DB_PASSWORD_FILE` in the env block above. This
+            # mountPath and that value's directory are one path written twice, and
+            # since ADR-0569 deleted the binary's compiled-in path there is no
+            # third copy — but these two must still be changed together.
+            - name: db-password
+              mountPath: /var/run/secrets/tag-db
+              readOnly: true
+            {{- if .Values.database.sslCaSecret }}
+            # A DIRECTORY MOUNT, never subPath — the same argument the serving
+            # certificate below makes, and it applies to an authority too. A
+            # subPath mount is a one-time copy kubelet never refreshes, so a
+            # rotated CA would never reach this pod and the pool would keep
+            # verifying against a bundle that no longer signs anything.
+            - name: engine-ca
+              mountPath: /var/run/config/engine-ca
+              readOnly: true
+            {{- end }}
+            {{- if and (kindIs "map" .Values.tls) .Values.tls.enabled }}
+            # A DIRECTORY MOUNT, never subPath. A subPath mount is a one-time
+            # copy that kubelet never refreshes, so the certificate would freeze
+            # at whatever it was when the pod started — and a serving certificate
+            # that never refreshes EXPIRES, after which every caller refuses this
+            # pod on a date nobody is watching.
+            - name: serving-cert
+              mountPath: /var/run/config/serving-cert
+              readOnly: true
+            {{- end }}
+            {{- if and (kindIs "map" .Values.tls) .Values.tls.enabled .Values.tls.clientCaSecret }}
+            # A DIRECTORY MOUNT, never subPath, for the same reason as
+            # `serving-cert` above: kubelet never refreshes a subPath mount, and
+            # a rotated authority would never reach this pod.
+            - name: client-ca
+              mountPath: /var/run/config/client-ca
+              readOnly: true
+            {{- end }}
+          # NO readiness probe hitting a /health that returns early. The process
+          # does not listen until the capability probe and migrations have both
+          # succeeded (D69), so "the port is open" already means "ready" — and a
+          # probe that passed earlier than that would report ready for a pod that
+          # cannot serve, which under D68 is a pod the HPA adds replicas around.
+          #
+          # A tcpSocket probe is still the right one once tls.enabled is set: it
+          # completes a TCP connection and no handshake, so it neither needs a
+          # certificate of its own nor cares which transport the port speaks.
+          {{- /* The rendered comment below says `0` renders no `lifecycle` block. That holds for the NUMBER 0 only: `with` passes the STRING "0", which `render-checks.yaml` refuses by name (yaadgaar 639). */}}
+          {{- with .Values.preStopSleepSeconds }}
+          # THE SLEEP IS FOR THE WITHDRAWAL, NOT FOR THE DRAIN (ledger 690).
+          # Deleting a pod fans out to two consumers that do not wait for each
+          # other: kubelet, which begins killing the container, and the
+          # EndpointSlice controller, whose removal then has to reach everything
+          # that routes here. Nothing orders those two. With no `preStop`,
+          # SIGTERM can win, and the drain below — which is careful, bounded and
+          # correct — then drains a listener that callers are still being sent
+          # to. What is lost is every request dispatched INTO that window, and no
+          # amount of drain budget helps with those: they arrive after the
+          # decision to stop and before anyone was told.
+          #
+          # THE PATH HERE IS EVERY CALLER'S OWN BALANCER, which is the longer
+          # of the two shapes this estate has. This Service is headless
+          # (`clusterIP: None` in `service.yaml`) so callers resolve the pod
+          # addresses and balance across them client-side through `yadgar-dial`.
+          # The removal therefore has to reach each CALLER's endpoint watch and
+          # then its balancer, rather than one kube-proxy per node — more hops
+          # than a virtual IP and less bounded, which is the case 5s is sized
+          # for.
+          #
+          # THIS IS NOT WHAT THE READINESS PROBE COVERS, and the probe's own
+          # stanza below says so: a pod being ROLLED never pays the probe window,
+          # because the EndpointSlice controller drops a pod carrying a
+          # `deletionTimestamp` with no probe involved. That probe governs the
+          # self-initiated rotation drain of ADR-0523, where there is no
+          # `deletionTimestamp` for anything to see. This governs the deletion
+          # path. The two do not overlap, and neither substitutes for the other.
+          #
+          # `sleep`, NOT AN `exec` OF /bin/sleep — AND THE IMAGE LEAVES NO
+          # CHOICE. `Containerfile` ships this binary on
+          # `ghcr.io/yadgarhq/runtime`, which is distroless/static (D63): no
+          # shell, no `sleep` binary. An `exec` handler would fail, kubelet would
+          # log the failure and proceed straight to SIGTERM, and this chart would
+          # look hardened while doing nothing whatsoever. The `sleep` action is
+          # the API server's own and needs neither shell nor binary. It wants a
+          # control plane at v1.30 or newer; verified present on the reference
+          # cluster's v1.36 with `kubectl explain
+          # pod.spec.containers.lifecycle.preStop.sleep`, and an older control
+          # plane would drop the field rather than refuse it.
+          #
+          # 5s IS PAID ON EVERY POD DEATH, which is the cost worth naming rather
+          # than burying. It lengthens a rolling update by 5s per batch and a
+          # node drain by 5s per pod, and it is spent INSIDE
+          # `terminationGracePeriodSeconds` above rather than added to it. `0`
+          # renders no `lifecycle` block at all.
+          lifecycle:
+            preStop:
+              sleep:
+                seconds: {{ . | int64 }}
+          {{- end }}
+          readinessProbe:
+            tcpSocket:
+              port: grpc
+            initialDelaySeconds: 2
+            # WITHDRAWAL IS `failureThreshold` x `periodSeconds`, AND BOTH ARE
+            # WRITTEN HERE (ledger 606). Only `periodSeconds` was ever spelled;
+            # `failureThreshold` was kubelet's inherited 3, so the 15s this pod
+            # stayed in the Service after it stopped listening was a number
+            # nobody chose and `git grep failureThreshold` could not find. 2 x 2
+            # makes it 4s, and makes it findable.
+            #
+            # THE CASE THIS COSTS IS NARROW, and naming it is what keeps the
+            # numbers honest. A pod being ROLLED does not pay it: the
+            # EndpointSlice controller drops a pod carrying a `deletionTimestamp`
+            # from the ready set at deletion, with no probe involved. A CRASHED
+            # container does not pay it either: kubelet reports a container that
+            # is not running as not ready on the next status sync, ahead of the
+            # prober. What pays it is a process that is ALIVE and has stopped
+            # listening, which is the self-initiated rotation drain of ADR-0523
+            # exactly: `rotate` ends the serve, the listener closes, and the
+            # process stays up for up to `DRAIN_BUDGET` with no
+            # `deletionTimestamp` for either fast path to see. In that window
+            # this probe is the ONLY thing that withdraws this pod.
+            #
+            # `timeoutSeconds` IS SPELLED BECAUSE `periodSeconds` DEPENDS ON IT.
+            # A prober worker ticks once per period and a probe may run for the
+            # whole timeout, so the product above is the real window only while
+            # the timeout is the smaller number. Raising `timeoutSeconds` past
+            # `periodSeconds` stretches the withdrawal silently, and that is the
+            # defect this stanza exists to stop repeating.
+            #
+            # WHY NOT TIGHTER, AND WHY NOT LOOSER. `failureThreshold: 1` lets one
+            # dropped SYN withdraw a healthy pod, and against `replicaCount: 2`
+            # that is half this service for the length of a transient. Note it
+            # would be a WITHDRAWAL, not an eviction: a PodDisruptionBudget
+            # governs the Eviction API and cannot act on a readiness-driven
+            # EndpointSlice change, so it is no backstop here.
+            #
+            # KEEPING 3 WAS THE REAL ALTERNATIVE and it is not free either. At
+            # `periodSeconds: 2` a threshold of 3 gives 6s — nine of the eleven
+            # seconds cut, while keeping the whole inherited transient budget.
+            # Dropping to 2 spends a third of that budget for the last 2s. It is
+            # taken because no chart here sets `affinity`, `topologySpread` or a
+            # `strategy`, so both replicas can co-locate and any node-local fault
+            # is already a whole-service fault; what 3 buys back is roughly 3s of
+            # recovery tail after the fault clears, against 11s off every
+            # rotation drain. `periodSeconds: 1`
+            # buys the same 4s at threshold 4, but it puts the period ON the
+            # timeout, so the arithmetic stops holding the moment a probe has to
+            # wait rather than being refused. There is no boot cost either way:
+            # failing readiness never kills a pod, and under D69 the port is not
+            # open until probe-and-migrate have finished, so failing repeatedly
+            # before that is the intended state rather than a regression. That
+            # clause is true HERE and only here — this service owns an engine.
+            # `gateway`, `iam` and `task` own none and say so in their own crate
+            # docs; their charts state the sub-second reason instead.
+            #
+            # WHAT THIS DOES NOT FIX: a wedged process that keeps its socket open
+            # answers a `tcpSocket` probe at every threshold. The root fix for
+            # the drain window is the process reporting not-ready BEFORE it
+            # closes the listener; this is chart-side mitigation for a
+            # binary-side gap, and it is filed as such.
+            #
+            # THIS SERVICE IS HEADLESS, so the withdrawal reaches callers through
+            # DNS and `yadgar-dial`'s re-resolution loop, whose `RERESOLVE` is
+            # 5s. That tick is added to the window above, which is the reason the
+            # probe half of it should not also be 15s: the two together were the
+            # dominant term, and 4s + one tick leaves the loop as the dominant
+            # one. Retuning `RERESOLVE` is a `dial` change and is not this one.
+            timeoutSeconds: 1
+            periodSeconds: 2
+            failureThreshold: 2
+          resources: {{- toYaml .Values.resources | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+      volumes:
+        # The ConfigMap `yadgarhq/config` renders, same reasoning as the
+        # mount above: unconditional, a directory, never optional.
+        - name: config-shared
+          configMap:
+            name: shared
+        - name: db-password
+          secret:
+            secretName: {{ .Values.database.passwordSecret }}
+        {{- if .Values.database.sslCaSecret }}
+        - name: engine-ca
+          secret:
+            secretName: {{ .Values.database.sslCaSecret }}
+            # REQUIRED, and this is the one place this chart does NOT copy the
+            # serving certificate's `optional: true`. That argument rests on the
+            # BINARY opening the file and naming it: `ServerTls` reads its own
+            # certificate, so an empty mount produces a refusal
+            # quoting the path. Nothing in this module opens the CA — sqlx does,
+            # at connect time, and its `CertificateInput::data` returns a bare
+            # `std::io::Error` from `std::fs::read` with NO path in it. The
+            # operator would get "error communicating with database: No such file
+            # or directory (os error 2)", which names neither the file nor the
+            # authority and points at the engine instead.
+            #
+            # So a FailedMount event, which at least names this volume and the
+            # Secret behind it, is the better of the two errors here — the
+            # opposite of the serving certificate's case, because the property
+            # that made `optional` better there does not hold.
+            # ONE KEY, and renaming it is half the point: an RDS bundle, a
+            # cert-manager Secret and a hand-assembled one all call this
+            # something different, and DB_SSL_CA_FILE names exactly one path.
+            items:
+              - key: {{ required "database.sslCaSecretKey names the key inside database.sslCaSecret that holds the CA bundle and must be set whenever sslCaSecret is; see the chart's values.yaml" .Values.database.sslCaSecretKey | quote }}
+                path: ca.pem
+        {{- end }}
+        {{- if and (kindIs "map" .Values.tls) .Values.tls.enabled }}
+        - name: serving-cert
+          secret:
+            secretName: {{ required "tls.certSecret holds the certificate and private key this module presents and must be set whenever tls.enabled is; see the chart's values.yaml" .Values.tls.certSecret }}
+            # OPTIONAL, and that is not laxity — it decides WHICH error the
+            # operator gets. A required mount that cannot be satisfied leaves the
+            # pod in ContainerCreating with a FailedMount event about a volume.
+            # An optional one mounts an empty directory, the binary finds no file
+            # at LISTEN_TLS_CERT_FILE, and it exits at boot naming THAT PATH and
+            # saying that TLS was asked for so a plaintext listener is not the
+            # answer. Neither starts; only one of them explains itself. There is
+            # no third outcome in which this pod answers callers over an
+            # unencrypted connection it was told to encrypt.
+            optional: true
+            # NAMED KEYS rather than the whole Secret. An issuer's Secret also
+            # carries `ca.crt`, which this mount does not take — the CALLER
+            # mounts that to verify this pod, and the authority this pod
+            # verifies CALLERS against arrives separately, through
+            # `tls.clientCaSecret` (B-U5) — and selecting the two keys it does need is also
+            # what renames whatever the issuer called them to the `tls.crt` and
+            # `tls.key` that LISTEN_TLS_CERT_FILE and LISTEN_TLS_KEY_FILE name.
+            items:
+              - key: {{ required "tls.certSecretKey names the key inside tls.certSecret that holds the certificate and must be set whenever tls.enabled is; see the chart's values.yaml" .Values.tls.certSecretKey | quote }}
+                path: tls.crt
+              - key: {{ required "tls.keySecretKey names the key inside tls.certSecret that holds the private key and must be set whenever tls.enabled is; see the chart's values.yaml" .Values.tls.keySecretKey | quote }}
+                path: tls.key
+        {{- end }}
+        {{- if and (kindIs "map" .Values.tls) .Values.tls.enabled .Values.tls.clientCaSecret }}
+        # THE AUTHORITY a CLIENT certificate is checked against
+        # (LISTEN_TLS_CLIENT_CA_FILE, ADR-0854, card B-U5). A PATH,
+        # never a PEM (D80). NOT `optional: true`: this block renders only
+        # when `tls.clientCaSecret` NAMES a Secret (truthiness, not `hasKey`
+        # — see the env block above), so a mount that cannot be satisfied is
+        # an adopter's typo rather than an unconfigured feature — the same
+        # argument `database.sslCaSecret`'s `engine-ca` volume makes above.
+        - name: client-ca
+          secret:
+            secretName: {{ .Values.tls.clientCaSecret | quote }}
+            items:
+              - key: {{ required "tls.clientCaSecretKey names the key inside tls.clientCaSecret that holds the CA bundle and must be set whenever tls.clientCaSecret is; see the chart's values.yaml" .Values.tls.clientCaSecretKey | quote }}
+                path: ca.crt
+        {{- end }}
