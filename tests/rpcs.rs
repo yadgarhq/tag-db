@@ -1,14 +1,13 @@
-//! `TagDbService` over the wire. S4 implements `ResolveTags`, `BatchGetTags`,
-//! `ExpandTags` and `ListTags`; the three curation RPCs answer
-//! `UNIMPLEMENTED` until S5 lands.
+//! `TagDbService` over the wire: all seven RPCs are served (S4 the resolve and
+//! the three reads, S5 the three curation RPCs).
 //!
-//! **OVER THE WIRE, AND WITH THE SERVICE'S OWN MESSAGE.** A server that never
-//! registered `TagDbService` also answers `UNIMPLEMENTED` for every path, so the
-//! status alone would pass against a binary that serves nothing. Each case
-//! therefore also asserts the message the stub writes, which names the RPC.
+//! **OVER THE WIRE, AND REFUSED FOR A REASON OF ITS OWN.** A server that never
+//! registered `TagDbService` answers `UNIMPLEMENTED` for every path. Each case
+//! is therefore refused by this module itself: a boundary check, or a pool
+//! that cannot connect.
 //!
-//! No engine is involved: the pool is lazy and points nowhere, so the stubs
-//! never touch it and `ListTags` fails to acquire within half a second.
+//! No engine is involved: the pool is lazy and points nowhere, so a call that
+//! passes its boundary checks fails to acquire within half a second.
 
 use std::time::Duration;
 
@@ -80,34 +79,25 @@ where
         .expect_err(rpc)
 }
 
-fn assert_stub(rpc: &str, status: &tonic::Status) {
-    assert_eq!(status.code(), Code::Unimplemented, "{rpc}: {status:?}");
-    assert!(
-        status.message().contains(&format!("TagDbService.{rpc}")),
-        "{rpc}: the message must come from tag-db's own stub, got {:?}",
-        status.message()
-    );
-}
-
+/// The three curation RPCs are served. `AliasTag` with an empty source and
+/// target is refused before the pool (source equals target); the other two
+/// get past their checks and fail on the unreachable pool.
 #[tokio::test]
-async fn the_three_curation_rpcs_answer_unimplemented() {
+async fn the_three_curation_rpcs_are_served() {
     let channel = serve().await;
-    let cases = [
+    let alias = call(&channel, "AliasTag", AliasTagRequest::default()).await;
+    assert_eq!(alias.code(), Code::InvalidArgument, "AliasTag: {alias:?}");
+    for (rpc, status) in [
         (
             "PromoteTag",
             call(&channel, "PromoteTag", PromoteTagRequest::default()).await,
         ),
         (
-            "AliasTag",
-            call(&channel, "AliasTag", AliasTagRequest::default()).await,
-        ),
-        (
             "RetireTag",
             call(&channel, "RetireTag", RetireTagRequest::default()).await,
         ),
-    ];
-    for (rpc, status) in &cases {
-        assert_stub(rpc, status);
+    ] {
+        assert_eq!(status.code(), Code::Unavailable, "{rpc}: {status:?}");
     }
 }
 

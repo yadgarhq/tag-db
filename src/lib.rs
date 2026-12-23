@@ -6,7 +6,8 @@
 //!
 //! S3 of `plans/the-tag-module.md` built boot, TLS, the schema and the
 //! reserved-tag seed. S4 serves `ResolveTags`, `BatchGetTags`, `ExpandTags`
-//! and `ListTags`. The three curation RPCs answer `UNIMPLEMENTED` until S5.
+//! and `ListTags`. S5 serves the three curation RPCs, `PromoteTag`,
+//! `AliasTag` and `RetireTag`.
 
 #![forbid(unsafe_code)]
 
@@ -21,6 +22,7 @@ pub mod seed;
 pub mod service;
 pub mod status;
 pub mod txn;
+pub mod write;
 
 /// Generated from the vendored contract (D16, D70).
 ///

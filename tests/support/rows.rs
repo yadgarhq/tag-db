@@ -1,13 +1,13 @@
-//! Rows the S4 suites seed and read back directly.
+//! Rows the suites seed and read back directly, and the curation calls.
 //!
-//! An ALIAS, RETIRED or prefix row can only be written by S5's curation RPCs
-//! or by a migration, so a test that needs one inserts it at the storage
-//! level. Reaching around the service for a fixture is honest; the code under
-//! test never does.
+//! An S4 suite that needs an ALIAS, RETIRED or prefix row inserts it at the
+//! storage level: a prefix row only a migration writes, and those suites
+//! predate S5's curation RPCs. Reaching around the service for a fixture is
+//! honest; the code under test never does.
 
 use sqlx::Row as _;
 use tonic::{Request, Status};
-use yadgar_tag_db::pb::yadgar::common::v1::{Idempotency, Scope};
+use yadgar_tag_db::pb::yadgar::common::v1::{Idempotency, Meta, Scope};
 use yadgar_tag_db::pb::yadgar::tag::v1::tag_db_service_server::TagDbService as _;
 use yadgar_tag_db::pb::yadgar::tag::v1::*;
 
@@ -89,6 +89,72 @@ impl World {
             .map(|r| r.into_inner().tags)
     }
 
+    /// `PromoteTag(id, expect_version)` with `key` under [`scope`].
+    pub async fn promote(
+        &self,
+        id: &str,
+        expect_version: u64,
+        key: Option<Idempotency>,
+    ) -> Result<Meta, Status> {
+        self.promote_as(scope(), id, expect_version, key).await
+    }
+
+    pub async fn promote_as(
+        &self,
+        scope: Option<Scope>,
+        id: &str,
+        expect_version: u64,
+        key: Option<Idempotency>,
+    ) -> Result<Meta, Status> {
+        self.db
+            .promote_tag(Request::new(PromoteTagRequest {
+                idempotency: key,
+                scope,
+                id: id.into(),
+                expect_version,
+            }))
+            .await
+            .map(|r| r.into_inner().meta.expect("a curation answer carries meta"))
+    }
+
+    /// `AliasTag(id -> canonical_urn, expect_version)` with `key`.
+    pub async fn alias(
+        &self,
+        id: &str,
+        canonical_urn: &str,
+        expect_version: u64,
+        key: Option<Idempotency>,
+    ) -> Result<Meta, Status> {
+        self.db
+            .alias_tag(Request::new(AliasTagRequest {
+                idempotency: key,
+                scope: scope(),
+                id: id.into(),
+                canonical_urn: canonical_urn.into(),
+                expect_version,
+            }))
+            .await
+            .map(|r| r.into_inner().meta.expect("a curation answer carries meta"))
+    }
+
+    /// `RetireTag(id, expect_version)` with `key`.
+    pub async fn retire(
+        &self,
+        id: &str,
+        expect_version: u64,
+        key: Option<Idempotency>,
+    ) -> Result<Meta, Status> {
+        self.db
+            .retire_tag(Request::new(RetireTagRequest {
+                idempotency: key,
+                scope: scope(),
+                id: id.into(),
+                expect_version,
+            }))
+            .await
+            .map(|r| r.into_inner().meta.expect("a curation answer carries meta"))
+    }
+
     /// Insert a row the way curation or a migration would leave it.
     pub async fn seed_tag(
         &self,
@@ -167,6 +233,15 @@ impl World {
             .await
             .expect("count")
             .get("n")
+    }
+
+    /// How many idempotency claims `tag_write` holds: a refused call must
+    /// leave none behind.
+    pub async fn claims(&self) -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM tag_write")
+            .fetch_one(&self.pool)
+            .await
+            .expect("count claims")
     }
 
     /// Every row's `(name, usage_count, version)`, to prove a call changed none.

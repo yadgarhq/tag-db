@@ -1,5 +1,6 @@
-//! The schema S3 creates: migrations 1-3, the two tables, and the constraints
-//! the database enforces itself (D82: a contract binds where it is enforced).
+//! The schema: migrations 1-3 (S3: the two tables, and the constraints the
+//! database enforces itself; D82: a contract binds where it is enforced) and
+//! migration 4 (S5: tag ids compare byte for byte).
 //!
 //! Every insert here goes straight to the table. S3 has no RPC that writes a
 //! row, and the point is what the ENGINE refuses, whoever the writer is.
@@ -48,9 +49,9 @@ async fn count_named(pool: &MySqlPool, name: &str) -> i64 {
 }
 
 #[tokio::test]
-async fn an_empty_database_boots_to_migration_3_with_both_tables() {
+async fn an_empty_database_boots_to_migration_4_with_both_tables() {
     let w = World::fresh("tag_db_migration_boot").await;
-    assert_eq!(w.applied, 3, "migrations 1-3 apply, and no other");
+    assert_eq!(w.applied, 4, "migrations 1-4 apply, and no other");
     let tables: Vec<String> = sqlx::query_scalar(
         "SELECT CAST(table_name AS CHAR) FROM information_schema.tables \
          WHERE table_schema = DATABASE() AND table_name IN ('tag', 'tag_write') \
@@ -180,8 +181,10 @@ async fn tag_write_has_the_claim_unit_columns_under_a_binary_collation() {
             "created_at"
         ]
     );
+    // Binary since migration 2; NO PAD binary since migration 4, so a key
+    // and the same key with a trailing space are distinct claims.
     for (name, collation) in &columns[..3] {
-        assert_eq!(collation.as_deref(), Some("utf8mb4_bin"), "{name}");
+        assert_eq!(collation.as_deref(), Some("utf8mb4_nopad_bin"), "{name}");
     }
     let pk: Vec<String> = sqlx::query_scalar(
         "SELECT CAST(column_name AS CHAR) FROM information_schema.statistics \
@@ -210,5 +213,55 @@ async fn one_index_of_tag_starts_with_canonical_urn() {
         leading.len(),
         1,
         "indexes led by canonical_urn: {leading:?}"
+    );
+}
+
+#[tokio::test]
+async fn tag_ids_and_claim_keys_compare_byte_for_byte_after_migration_4() {
+    let w = World::fresh("tag_db_migration_exact_ids").await;
+    let collations: Vec<(String, String)> = sqlx::query_as(
+        "SELECT CAST(column_name AS CHAR), CAST(collation_name AS CHAR)
+           FROM information_schema.columns
+          WHERE table_schema = DATABASE() AND table_name = 'tag'
+            AND column_name IN ('id', 'canonical_urn')
+          ORDER BY column_name",
+    )
+    .fetch_all(&w.pool)
+    .await
+    .expect("columns");
+    assert_eq!(
+        collations,
+        [
+            ("canonical_urn".to_string(), "utf8mb4_nopad_bin".to_string()),
+            ("id".to_string(), "utf8mb4_nopad_bin".to_string()),
+        ]
+    );
+    let claim: Vec<(String, String)> = sqlx::query_as(
+        "SELECT CAST(column_name AS CHAR), CAST(collation_name AS CHAR)
+           FROM information_schema.columns
+          WHERE table_schema = DATABASE() AND table_name = 'tag_write'
+            AND column_name IN ('project_id', 'user_id', 'idem_key')
+          ORDER BY column_name",
+    )
+    .fetch_all(&w.pool)
+    .await
+    .expect("columns");
+    let nopad = |c: &str| (c.to_string(), "utf8mb4_nopad_bin".to_string());
+    assert_eq!(
+        claim,
+        [nopad("idem_key"), nopad("project_id"), nopad("user_id")]
+    );
+    let pk: Vec<String> = sqlx::query_scalar(
+        "SELECT CAST(column_name AS CHAR) FROM information_schema.key_column_usage
+          WHERE table_schema = DATABASE() AND table_name = 'tag_write'
+            AND constraint_name = 'PRIMARY' ORDER BY ordinal_position",
+    )
+    .fetch_all(&w.pool)
+    .await
+    .expect("primary key");
+    assert_eq!(
+        pk,
+        ["project_id", "user_id", "idem_key"],
+        "the primary key survives"
     );
 }

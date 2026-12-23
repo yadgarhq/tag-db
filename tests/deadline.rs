@@ -39,8 +39,17 @@ fn with_deadline<T>(message: T, timeout: Option<Duration>) -> Request<T> {
     request
 }
 
-/// Every RPC S4 serves, so each acquire site is driven.
-async fn every_rpc(w: &World, timeout: Option<Duration>) -> Vec<(&'static str, Status, Duration)> {
+/// Every RPC this module serves, so each acquire site is driven.
+///
+/// The curation calls name distinct PROPOSED rows (from [`curatable`]) at
+/// their right versions, so each call would change a row if it got through:
+/// `AliasTag(x, x)` is refused before the acquire and would test nothing, and
+/// a reserved row is refused after it.
+async fn every_rpc(
+    w: &World,
+    rows: &Curatable,
+    timeout: Option<Duration>,
+) -> Vec<(&'static str, Status, Duration)> {
     let mut seen = Vec::new();
     macro_rules! run {
         ($name:literal, $call:expr) => {{
@@ -86,7 +95,79 @@ async fn every_rpc(w: &World, timeout: Option<Duration>) -> Vec<(&'static str, S
             timeout
         ))
     );
+    run!(
+        "PromoteTag",
+        w.db.promote_tag(with_deadline(
+            PromoteTagRequest {
+                idempotency: fresh_key(),
+                scope: scope(),
+                id: rows.promote.clone(),
+                expect_version: 1,
+            },
+            timeout
+        ))
+    );
+    run!(
+        "AliasTag",
+        w.db.alias_tag(with_deadline(
+            AliasTagRequest {
+                idempotency: fresh_key(),
+                scope: scope(),
+                id: rows.alias.clone(),
+                canonical_urn: rows.target.clone(),
+                expect_version: 1,
+            },
+            timeout
+        ))
+    );
+    run!(
+        "RetireTag",
+        w.db.retire_tag(with_deadline(
+            RetireTagRequest {
+                idempotency: fresh_key(),
+                scope: scope(),
+                id: rows.retire.clone(),
+                expect_version: 1,
+            },
+            timeout
+        ))
+    );
     seen
+}
+
+/// Rows each curation call would move if it reached the engine.
+struct Curatable {
+    promote: String,
+    alias: String,
+    target: String,
+    retire: String,
+}
+
+/// Seeded before the pool is held: three PROPOSED rows and `decision`, the
+/// CANONICAL alias target.
+async fn curatable(w: &World) -> Curatable {
+    Curatable {
+        promote: w.seed_tag("to-promote", PROPOSED, None, false, 0).await,
+        alias: w.seed_tag("to-alias", PROPOSED, None, false, 0).await,
+        target: w.id_of("decision").await,
+        retire: w.seed_tag("to-retire", PROPOSED, None, false, 0).await,
+    }
+}
+
+/// Every row's `(name, status, version, canonical_urn)`, read on a SEPARATE
+/// pool: the service's own is held.
+async fn rows_of(name: &str) -> Vec<(String, i8, u64, Option<String>)> {
+    let pool = sqlx::mysql::MySqlPoolOptions::new()
+        .max_connections(1)
+        .connect(&format!("{}/{name}", base_dsn()))
+        .await
+        .expect("pool");
+    let rows = sqlx::query_as("SELECT name, status, version, canonical_urn FROM tag ORDER BY name")
+        .fetch_all(&pool)
+        .await
+        .expect("select");
+    pool.close().await;
+    rows
 }
 
 /// Read on a SEPARATE pool: the service's own is held.
@@ -109,9 +190,11 @@ async fn usage_of_decision(name: &str) -> u64 {
 async fn an_exhausted_pool_answers_deadline_exceeded_inside_the_callers_deadline() {
     let name = "tag_db_deadline_exhausted";
     let w = World::exhaustible(name, CEILING).await;
+    let rows = curatable(&w).await;
+    let before = rows_of(name).await;
     let _only = w.pool.acquire().await.expect("hold the only connection");
 
-    for (rpc, status, elapsed) in every_rpc(&w, Some(CALLER)).await {
+    for (rpc, status, elapsed) in every_rpc(&w, &rows, Some(CALLER)).await {
         assert_eq!(
             status.code(),
             Code::DeadlineExceeded,
@@ -123,15 +206,17 @@ async fn an_exhausted_pool_answers_deadline_exceeded_inside_the_callers_deadline
         );
     }
     assert_eq!(usage_of_decision(name).await, 0, "no usage_count changed");
+    assert_eq!(rows_of(name).await, before, "no row changed");
 }
 
 #[tokio::test]
 async fn without_a_deadline_the_acquire_still_fails_at_its_own_ceiling() {
     let ceiling = Duration::from_millis(400);
     let w = World::exhaustible("tag_db_deadline_none", ceiling).await;
+    let rows = curatable(&w).await;
     let _only = w.pool.acquire().await.expect("hold the only connection");
 
-    for (rpc, status, elapsed) in every_rpc(&w, None).await {
+    for (rpc, status, elapsed) in every_rpc(&w, &rows, None).await {
         assert_eq!(status.code(), Code::Unavailable, "{rpc}: {status:?}");
         assert!(elapsed >= ceiling, "{rpc} gave up after {elapsed:?}");
     }

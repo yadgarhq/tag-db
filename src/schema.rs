@@ -11,7 +11,12 @@
 use yadgar_store::migrate::{Migration, MigrationError, MigrationSet};
 
 pub fn migrations() -> Result<MigrationSet, MigrationError> {
-    MigrationSet::new(vec![create_tag(), tag_write_claim(), seed_reserved_tags()])
+    MigrationSet::new(vec![
+        create_tag(),
+        tag_write_claim(),
+        seed_reserved_tags(),
+        exact_tag_ids(),
+    ])
 }
 
 /// The vocabulary (D51): one row per name.
@@ -81,7 +86,8 @@ fn create_tag() -> Migration {
 /// - `idem_key` is `VARCHAR(288)`: task-db's 255 for the writer's own key,
 ///   plus 33 for a `<module>:` prefix of at most 32 characters and the colon
 ///   (ADR-1643), so a writer can pass any key its own store accepts.
-/// - The three key columns are `utf8mb4_bin`, as the unit's contract says: a
+/// - The three key columns are `utf8mb4_bin`, as the unit's contract says
+///   (migration 4 moves them to `utf8mb4_nopad_bin`: `utf8mb4_bin` pads): a
 ///   case- or accent-folding collation lets two distinct keys match one row
 ///   and replay its response.
 /// - `response` is a `BLOB`, not task-db's `VARBINARY(4096)`: a `ResolveTags`
@@ -147,6 +153,46 @@ fn seed_reserved_tags() -> Migration {
                    'yadgar:user:01938a6e-2c00-7000-8000-000000000001',
                    'yadgar:user:01938a6e-2c00-7000-8000-000000000001',
                    'ledger-', 1, TRUE, TRUE)"
+            .into(),
+    }
+}
+
+/// Tag ids and claim keys compare byte for byte.
+///
+/// Migration 1 left `tag.id` and `tag.canonical_urn` on the server's default
+/// collation, `utf8mb4_uca1400_ai_ci`, which folds case and accents and
+/// ignores trailing spaces. A case-variant or trailing-space id then matched a
+/// stored row: a curation call could act on it.
+///
+/// Migration 2 put `tag_write`'s key columns on `utf8mb4_bin`, which is PAD
+/// SPACE in MariaDB: `'k9 '` equals `'k9'`, so two distinct keys shared one
+/// claim and the second call replayed, or was refused for, the first one's
+/// request. The primary key `(project_id, user_id, idem_key)` is kept; only
+/// its columns' collation changes.
+///
+/// **`utf8mb4_nopad_bin`, NOT `utf8mb4_bin`.** The NO PAD binary collation
+/// compares the bytes and nothing else.
+///
+/// Every stored id is a `yadgar:tag:<uuid>` minted in lower case (UUIDv7 by
+/// `ResolveTags`, the seed's UUIDv5 literals), so no stored value changes and
+/// the primary key stays unique. Two claim keys equal under PAD SPACE were one
+/// row, so the claim key stays unique too.
+fn exact_tag_ids() -> Migration {
+    Migration {
+        version: 4,
+        name: "exact_tag_ids".into(),
+        sql: "ALTER TABLE tag
+                  MODIFY id            VARCHAR(96) CHARACTER SET utf8mb4
+                                       COLLATE utf8mb4_nopad_bin NOT NULL,
+                  MODIFY canonical_urn VARCHAR(96) CHARACTER SET utf8mb4
+                                       COLLATE utf8mb4_nopad_bin NULL DEFAULT NULL;
+              ALTER TABLE tag_write
+                  MODIFY project_id    VARCHAR(255) CHARACTER SET utf8mb4
+                                       COLLATE utf8mb4_nopad_bin NOT NULL,
+                  MODIFY user_id       VARCHAR(64)  CHARACTER SET utf8mb4
+                                       COLLATE utf8mb4_nopad_bin NOT NULL,
+                  MODIFY idem_key      VARCHAR(288) CHARACTER SET utf8mb4
+                                       COLLATE utf8mb4_nopad_bin NOT NULL"
             .into(),
     }
 }

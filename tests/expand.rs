@@ -147,3 +147,22 @@ async fn exactly_256_ids_is_answered() {
     assert_eq!(ids(&got[0]).len(), 256);
     assert!(ids(&got[0]).contains(&big));
 }
+
+#[tokio::test]
+async fn an_alias_joins_its_targets_set_and_a_promote_takes_it_out() {
+    let w = World::fresh("tag_db_expand_curated").await;
+    let decisions = w.resolve(&["decisions"]).await[0].id.clone();
+    let decision = w.id_of("decision").await;
+
+    w.alias(&decisions, &decision, 1, fresh_key())
+        .await
+        .expect("alias");
+    let got = expand(&w, &["decision"]).await.expect("expand");
+    assert_eq!(ids(&got[0]), set(&[&decision, &decisions]));
+
+    w.promote(&decisions, 2, fresh_key())
+        .await
+        .expect("promote");
+    let got = expand(&w, &["decision"]).await.expect("expand");
+    assert_eq!(ids(&got[0]), set(&[&decision]));
+}
