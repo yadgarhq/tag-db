@@ -29,7 +29,7 @@ description = "The tag module's -db twin: the only writer of the tag vocabulary,
 # `v0.8.12` CARRIES WHAT S3 NEEDS: the idempotency claim unit (`idem`, S1,
 # ADR-1620), whose column contract `tag_write` follows, and `SYSTEM_USER_ID`
 # (S1b, ADR-1623, ADR-1795), the owner of every seeded row.
-yadgar-store = { git = "https://github.com/yadgarhq/store.git", tag = "v0.8.12" }
+yadgar-store = { git = "https://github.com/yadgarhq/store.git", tag = "v0.8.13" }
 # In tonic 0.14 prost codegen moved out to tonic-prost; there is no "prost"
 # feature on tonic itself.
 tonic = { version = "0.14", default-features = false, features = [
