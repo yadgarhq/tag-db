@@ -82,7 +82,7 @@ yadgar-telemetry = { git = "https://github.com/yadgarhq/telemetry.git", tag = "v
 # ADR-0854) and verifies a client certificate against
 # LISTEN_TLS_CLIENT_CA_FILE when the mode is `optional` or `required`. Default
 # features stay on: `rotate` is the watcher above.
-yadgar-lifecycle = { git = "https://github.com/yadgarhq/lifecycle.git", tag = "v0.5.2", features = [
+yadgar-lifecycle = { git = "https://github.com/yadgarhq/lifecycle.git", tag = "v0.5.3", features = [
   "serve-tls",
 ] }
 sqlx = { version = "0.9", default-features = false, features = [
@@ -115,7 +115,7 @@ uuid = { version = "1", features = ["v7"] }
 # so `tests/chart_request_deadline.rs` could read `min_request_timeout()` back;
 # that test still does. Every crate dial links was already in Cargo.lock
 # through the dev side. This binary still dials nothing.
-yadgar-dial = { git = "https://github.com/yadgarhq/dial.git", tag = "v0.3.1" }
+yadgar-dial = { git = "https://github.com/yadgarhq/dial.git", tag = "v0.3.2" }
 
 [build-dependencies]
 tonic-prost-build = "0.14"
