@@ -53,7 +53,9 @@ mod support;
 
 use std::os::unix::process::ExitStatusExt;
 
-use support::{describe, fresh_boot_database, Booted, FIXTURE, MARGIN, POLL, SPLAY_MAX};
+use support::{
+    describe, fresh_boot_database, Booted, BOOT_DEADLINE, FIXTURE, MARGIN, POLL, SPLAY_MAX,
+};
 use yadgar_lifecycle::DRAIN_BUDGET;
 
 /// A fresh database and the environment pointing the binary at it, one pair
@@ -173,10 +175,10 @@ async fn a_bind_failure_exits_non_zero_on_its_own_naming_the_listen_address() {
     }
 
     let mut tag_db = Booted::start(&env);
-    // The "listening" line is logged BEFORE the serving task binds, so the
-    // five seconds below start when the bind is attempted, not at process start.
-    tag_db.wait_until_listening();
-    let status = tag_db.wait_for_exit("on its own after the bind failed", MARGIN);
+    // The listener is bound BEFORE "tag-db listening" is logged (see `run`), so a
+    // failed bind exits without ever logging it. The exit wait therefore spans
+    // the probe and the migration as well as the bind.
+    let status = tag_db.wait_for_exit("on its own after the bind failed", BOOT_DEADLINE);
 
     assert_eq!(
         status.code(),
@@ -193,7 +195,48 @@ async fn a_bind_failure_exits_non_zero_on_its_own_naming_the_listen_address() {
         seen.contains("Address already in use"),
         "the refusal must carry the OS reason: {seen}"
     );
+    assert!(
+        !seen.contains("\"tag-db listening\""),
+        "a failed bind must not log that the server is listening: {seen}"
+    );
     drop(held);
+}
+
+/// THE LINE MEANS THE PORT IS BOUND (yaadgaar #1389, the race write#14 fixed).
+/// `tag-db listening` used to be logged before the server task was spawned, so a
+/// client that connected the moment it read the line could get
+/// `ConnectionRefused`. The race is narrow, so one boot proves little: boot
+/// repeatedly and connect with NO retry each time. One database for every
+/// round: the second boot onwards finds it migrated.
+#[tokio::test]
+async fn the_listening_line_is_never_logged_before_the_port_accepts_a_connection() {
+    let root = tempfile_dir("listen_race");
+    let base = cleartext_env("listen_race", &root).await;
+    for round in 0..25 {
+        let listen = {
+            let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port");
+            probe
+                .local_addr()
+                .expect("a bound port has an address")
+                .to_string()
+        };
+        let mut env = base.clone();
+        for (key, value) in &mut env {
+            if key == "LISTEN" {
+                value.clone_from(&listen);
+            }
+        }
+        let mut tag_db = Booted::start(&env);
+        tag_db.wait_until_listening();
+        // CLOSED BEFORE SIGTERM: an open connection holds the drain for its
+        // whole budget, and 25 rounds of that is minutes.
+        let connected = std::net::TcpStream::connect(&listen).map(drop);
+        tag_db.terminate();
+        tag_db.wait_for_exit("after SIGTERM", DRAIN_BUDGET + MARGIN);
+        connected.unwrap_or_else(|e| {
+            panic!("round {round}: the line was logged but {listen} refused: {e}")
+        });
+    }
 }
 
 /// A per-test scratch directory for the password file `cleartext_env` writes

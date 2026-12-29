@@ -96,7 +96,10 @@ sqlx = { version = "0.9", default-features = false, features = [
 # calls, and those are `yadgar-lifecycle`'s now — that crate declares the feature
 # it needs. Cargo features are additive, so the built tree is unchanged; what is
 # removed is a manifest line claiming this crate handles signals itself.
-tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }
+# `TcpListenerStream`: the listener is bound BEFORE the "tag-db listening" line
+# (src/main.rs) and handed to the server. Already in the lock file by way of tonic.
+tokio-stream = { version = "0.1", features = ["net"] }
 thiserror = "2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
@@ -130,11 +133,6 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 # for, since this module only ever answers. A dev-dependency's features do not
 # reach anything that links this crate, so the shipped tree is unchanged.
 tonic = { version = "0.14", default-features = false, features = ["channel"] }
-# `TcpListenerStream` is what lets a listener be BOUND before it is served:
-# picking a port and reopening it leaves a window in which something else can
-# take it, and the rig binds one port on two addresses. Already in the lock file
-# by way of tokio, so this adds no crate to the dependency graph.
-tokio-stream = { version = "0.1", features = ["net"] }
 # Certificates are MINTED PER RUN rather than checked in: a fixture key in the
 # repository is a secret in the repository, and it expires on a date nobody is
 # watching. Same crate and same features yadgar-dial uses for the client half of
