@@ -2,6 +2,7 @@
 //! shares.
 
 use tonic::Status;
+use yadgar_store::sqlstate::{classify, Contention};
 
 /// The most names one name check reports, so a refusal stays readable.
 const NAMED: usize = 8;
@@ -46,23 +47,15 @@ pub fn internal(e: sqlx::Error) -> Status {
 }
 
 /// Whether `e` is a deadlock the engine broke by rolling this transaction
-/// back (MariaDB 1213, SQLSTATE 40001), so the whole transaction may run again.
+/// back (MariaDB 1213, or 1020, a snapshot conflict), so the whole transaction
+/// may run again. The mapping is `yadgar_store::sqlstate::classify` (ADR-1616).
 pub fn deadlocked(e: &sqlx::Error) -> bool {
-    let Some(db) = e.as_database_error() else {
-        return false;
-    };
-    db.code().as_deref() == Some("40001")
-        || db
-            .try_downcast_ref::<sqlx::mysql::MySqlDatabaseError>()
-            .is_some_and(|e| e.number() == 1213)
+    classify(e) == Some(Contention::Deadlock)
 }
 
-/// 1213 and 1205 (ER_LOCK_WAIT_TIMEOUT, which reports HY000).
+/// 1213, 1020 and 1205 (ER_LOCK_WAIT_TIMEOUT, which reports HY000).
 fn contended(e: &sqlx::Error) -> bool {
-    deadlocked(e)
-        || e.as_database_error()
-            .and_then(|db| db.try_downcast_ref::<sqlx::mysql::MySqlDatabaseError>())
-            .is_some_and(|e| e.number() == 1205)
+    classify(e).is_some()
 }
 
 /// Whether `name` is already normalised: 1-64 characters, each in
@@ -149,8 +142,9 @@ mod tests {
         assert_eq!(distinct(&names), ["b", "a", "c"]);
     }
 
-    /// A database error with a chosen SQLSTATE, for the classifier. MariaDB
-    /// reports 1213 with SQLSTATE 40001.
+    /// A database error with a chosen SQLSTATE, for the classifier. The
+    /// engine's own 1213, 1020 and 1205 are proved in `tests/retry.rs` and
+    /// `tests/snapshot_conflict.rs`: `classify` reads the engine error number.
     #[derive(Debug)]
     struct Engine(&'static str);
     impl std::fmt::Display for Engine {
@@ -178,13 +172,6 @@ mod tests {
         fn kind(&self) -> sqlx::error::ErrorKind {
             sqlx::error::ErrorKind::Other
         }
-    }
-
-    #[test]
-    fn a_deadlock_is_retryable_and_answers_aborted_when_mapped() {
-        let e = sqlx::Error::Database(Box::new(Engine("40001")));
-        assert!(deadlocked(&e));
-        assert_eq!(internal(e).code(), tonic::Code::Aborted);
     }
 
     #[test]
