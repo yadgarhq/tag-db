@@ -204,9 +204,10 @@ database:
   # runs the operator sets this true; one who brings their own engine — RDS, Aurora,
   # Cloud SQL, Azure MySQL — leaves it false and points `host` above at it.
   #
-  # TURNING IT ON WHILE `yadgarhq/deploy`'s `infra/databases/tag-db.yaml` still
-  # exists puts TWO OWNERS ON ONE OBJECT NAME. Retiring that copy is filed with its
-  # own ordering, and this organisation keeps this toggle false meanwhile.
+  # `tag-db` never had a `yadgarhq/deploy` copy of this CR, so this chart is its only
+  # owner. TURNING IT ON WHILE another owner (an Argo Application, a hand-applied CR)
+  # manages an object of the same name puts TWO OWNERS ON ONE OBJECT NAME, and this
+  # organisation keeps this toggle false.
   #
   # THE IDENTITY FIELDS ARE THE KEYS ABOVE, not a second set of their own: the
   # instance's name is `host`, the database it bootstraps is `name`, its user is
