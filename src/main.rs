@@ -380,7 +380,7 @@ fn configure() -> Result<Configured, Box<dyn std::error::Error>> {
     //
     // PARSED AT BOOT rather than at the first poll, so a mistyped interval fails
     // the boot instead of becoming a hot loop nobody would see.
-    let schedule = rotation_config.schedule().map_err(|e| e.to_string())?;
+    let schedule = rotate::schedule_of(&rotation_config)?;
 
     Ok(Configured {
         config,

@@ -70,6 +70,18 @@ pub use yadgar_lifecycle::rotate::{
 use crate::service::SERVICE;
 use yadgar_lifecycle::serve_tls::ServerTls;
 
+/// The rotation schedule, refused with its cause chain (ADR-0591).
+///
+/// `chain`, not `to_string`: `ScheduleError` keeps its cause as the `source`
+/// and out of `Display` (lifecycle ledger 737), so a bare `to_string` drops the
+/// parse or io reason. The other `to_string` sites in `main` take errors whose
+/// `Display` already carries their `source`; `chain` there would print it twice.
+pub fn schedule_of(config: &Configuration) -> Result<Schedule, String> {
+    config
+        .schedule()
+        .map_err(|e| yadgar_telemetry::diagnose::chain(&e))
+}
+
 /// Everything this deployment read at boot, hashed as it was read.
 ///
 /// **A CLEARTEXT `tag-db` STILL WATCHES SOMETHING**, which is why the password

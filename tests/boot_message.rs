@@ -12,6 +12,8 @@
 
 use std::process::Command;
 
+mod support;
+
 /// Run the real binary with exactly `vars` in its environment, and return what
 /// it printed to stderr. It must exit non-zero: these are all refusals.
 fn refusal(vars: &[(&str, &str)]) -> String {
@@ -278,5 +280,38 @@ fn an_unset_listen_max_concurrent_streams_names_the_variable_and_the_chart_key()
     assert!(
         !stderr.contains("Missing"),
         "the operator got the Debug variant, not the sentence: {stderr}"
+    );
+}
+
+/// yaadgaar #1486 (ADR-0591): the rotation schedule's refusal keeps its cause
+/// out of `Display` (it is the `source`), so the binary must walk the chain. A
+/// poll interval of `60s` is refused naming the knob AND the parse reason,
+/// which prints exactly once.
+#[test]
+fn an_unparsable_rotation_interval_prints_its_parse_reason_once() {
+    let dir = std::env::temp_dir().join(format!("tag-db-1486-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let password = dir.join("db-password");
+    std::fs::write(&password, "not-a-real-password").unwrap();
+    let vars = support::cleartext_env_for(
+        "fixture_user".to_string(),
+        "engine.example.invalid".to_string(),
+        13306,
+        "fixture_db",
+        &password,
+    );
+    let stderr = support::refusal_with_document(
+        &vars,
+        "tlsRotation:\n  pollSeconds: 60s\n  splayMaxSeconds: 300\n",
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        stderr.contains("pollSeconds"),
+        "the knob is not named: {stderr}"
+    );
+    assert_eq!(
+        stderr.matches("invalid digit found in string").count(),
+        1,
+        "the parse reason must print exactly once: {stderr}"
     );
 }
