@@ -2689,7 +2689,7 @@ dependencies = [
 [[package]]
 name = "yadgar-dial"
 version = "0.1.0"
-source = "git+https://github.com/yadgarhq/dial.git?tag=v0.3.2#8a9602a138bd9a9e655751923c2a13fd57b7bba5"
+source = "git+https://github.com/yadgarhq/dial.git?tag=v0.3.5#124d978175ee22beb1c0577f159b37ec5a6e9b6b"
 dependencies = [
  "metrics",
  "rustls",
@@ -2703,7 +2703,7 @@ dependencies = [
 [[package]]
 name = "yadgar-lifecycle"
 version = "0.1.0"
-source = "git+https://github.com/yadgarhq/lifecycle.git?tag=v0.5.3#bb42a4f80d2d72d63297054db2d9d83379a83274"
+source = "git+https://github.com/yadgarhq/lifecycle.git?tag=v0.5.6#33c4852a80745f01738a8ead6e1fb09f93ea6563"
 dependencies = [
  "metrics",
  "rustls",
@@ -2721,7 +2721,7 @@ dependencies = [
 [[package]]
 name = "yadgar-store"
 version = "0.1.0"
-source = "git+https://github.com/yadgarhq/store.git?tag=v0.9.3#5834f96ca90027a6a4cadccd1e62a44b0a4fc8e1"
+source = "git+https://github.com/yadgarhq/store.git?tag=v0.9.4#dbb51ce3b5373cc946fe9127dbc6543eb2c1c46b"
 dependencies = [
  "sha2",
  "sqlx",
@@ -2756,7 +2756,7 @@ dependencies = [
 [[package]]
 name = "yadgar-telemetry"
 version = "0.1.0"
-source = "git+https://github.com/yadgarhq/telemetry.git?tag=v0.3.2#3c6c2cc77cb3bd836b15f2ab5e9fbca84041e62f"
+source = "git+https://github.com/yadgarhq/telemetry.git?tag=v0.3.6#7cf0b844abb04a8ad7fbf4fb36e9b1a6af58ec5e"
 dependencies = [
  "metrics",
  "metrics-exporter-prometheus",
