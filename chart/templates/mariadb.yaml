@@ -3,26 +3,25 @@ THE ENGINE THIS MODULE IS THE ONLY WRITER OF, rendered by the chart that consume
 
 ADR-0752 put the shared platform layer in `yadgarhq/platform` and kept this object
 out of it in one sentence: "an object that exactly one module consumes does NOT go
-here. The three MariaDB CRs belong to `iam-db`, `project-db` and `tag-db` behind
+here. The three MariaDB CRs belong to `iam-db`, `project-db` and `task-db` behind
 `database.create`." This instance has exactly one consumer — the Deployment rendered
 beside it — and no invariant spanning its siblings, which is the test that decides
 between the two homes.
 
-IT MOVED FROM `yadgarhq/deploy`'s `infra/databases/tag-db.yaml`, and that copy is
-NOT retired by this change: flipping this toggle true while that Argo Application
-still owns the object would put two owners on one name. Retiring the `deploy` copies
-is filed with its own ordering. Under this organisation's values `database.create`
-stays false.
+`tag-db` never had a `yadgarhq/deploy` copy of this CR, so this chart is the only
+owner. Flipping `database.create` true while another owner (an Argo Application, a
+hand-applied CR) manages an object of the same name would put two owners on one name.
+Under this organisation's values `database.create` stays false.
 
 EVERY IDENTITY FIELD BELOW IS READ FROM THE KEYS THE POD ALREADY READS, and that is
 the whole of why this template is short. `database.host`, `database.name`,
 `database.user` and `database.passwordSecret` are what `templates/deployment.yaml`
 hands the container as `DB_HOST`, `DB_NAME`, `DB_USER` and the Secret it mounts at
 `DB_PASSWORD_FILE`. A second set of keys for the engine's side would be two sources
-for one fact and would drift; `deploy/infra/databases/tag-db.yaml` records the
-failure that drift produces, where a wrong key mounts a Secret whose file the
-service cannot find and the symptom is a connection error rather than a missing
-file. `scripts/tests/test_mariadb.py` asserts the two sides against each other by
+for one fact and would drift, and the failure that drift produces is a wrong key
+that mounts a Secret whose file the service cannot find, where the symptom is a
+connection error rather than a missing file. `scripts/tests/test_mariadb.py` asserts
+the two sides against each other by
 reading BOTH out of the rendered objects.
 
 NO PASSWORD IN GIT. `generate: true` has the operator mint each credential on first
