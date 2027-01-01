@@ -418,7 +418,7 @@ server:
     # LISTEN_MAX_CONCURRENT_STREAMS. Range 1..10000.
     maxConcurrentStreams: 256
     # Seconds between HTTP/2 keepalive PINGs on an idle connection. Rendered as
-    # LISTEN_KEEPALIVE_INTERVAL_SECS. Range 1..3600.
+    # LISTEN_KEEPALIVE_INTERVAL_SECS. Range 2..3600.
     keepaliveIntervalSeconds: 30
     # Seconds to wait for a PING's answer before dropping the connection.
     # Rendered as LISTEN_KEEPALIVE_TIMEOUT_SECS. Range 1..600, and STRICTLY
