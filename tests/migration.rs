@@ -1,6 +1,7 @@
 //! The schema: migrations 1-3 (S3: the two tables, and the constraints the
 //! database enforces itself; D82: a contract binds where it is enforced) and
-//! migration 4 (S5: tag ids compare byte for byte).
+//! migration 4 (S5: tag ids compare byte for byte). Migration 5 has its own
+//! file, `tests/migration_5.rs`.
 //!
 //! Every insert here goes straight to the table. S3 has no RPC that writes a
 //! row, and the point is what the ENGINE refuses, whoever the writer is.
@@ -49,9 +50,9 @@ async fn count_named(pool: &MySqlPool, name: &str) -> i64 {
 }
 
 #[tokio::test]
-async fn an_empty_database_boots_to_migration_4_with_both_tables() {
+async fn an_empty_database_boots_to_migration_5_with_both_tables() {
     let w = World::fresh("tag_db_migration_boot").await;
-    assert_eq!(w.applied, 4, "migrations 1-4 apply, and no other");
+    assert_eq!(w.applied, 5, "migrations 1-5 apply, and no other");
     let tables: Vec<String> = sqlx::query_scalar(
         "SELECT CAST(table_name AS CHAR) FROM information_schema.tables \
          WHERE table_schema = DATABASE() AND table_name IN ('tag', 'tag_write') \
@@ -64,7 +65,7 @@ async fn an_empty_database_boots_to_migration_4_with_both_tables() {
 }
 
 /// `Foo` is refused by the CHECK, which is case-sensitive only because `name`
-/// is `utf8mb4_bin`: under the default collation `REGEXP` folds case and `Foo`
+/// has a binary collation (`utf8mb4_nopad_bin` since migration 5): under the default collation `REGEXP` folds case and `Foo`
 /// would pass. `_anchor` is refused by the CHECK (no underscore, ADR-1624).
 /// `a\n` and `decision\n` are refused too: PCRE's `$` matches before a final
 /// newline, so an anchored `^...$` pattern would accept them.

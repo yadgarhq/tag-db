@@ -16,6 +16,7 @@ pub fn migrations() -> Result<MigrationSet, MigrationError> {
         tag_write_claim(),
         seed_reserved_tags(),
         exact_tag_ids(),
+        exact_envelope_and_name(),
     ])
 }
 
@@ -28,7 +29,8 @@ pub fn migrations() -> Result<MigrationSet, MigrationError> {
 /// **`name` IS `utf8mb4_bin`.** Under the default `utf8mb4_uca1400_ai_ci`
 /// collation `REGEXP` folds case, so `Foo` would pass the CHECK, and the
 /// unique key would treat `decision` and `Decision` as one name. Binary
-/// collation makes both exact.
+/// collation makes both exact. (Migration 5 moves it to `utf8mb4_nopad_bin`:
+/// `utf8mb4_bin` pads.)
 ///
 /// **THE CHARSET IS `[a-z0-9.:-]`.** ADR-1624: "The tag charset stays
 /// `[a-z0-9._:-]`, at most 64 characters. No underscore is allowed." The
@@ -192,6 +194,67 @@ fn exact_tag_ids() -> Migration {
                   MODIFY user_id       VARCHAR(64)  CHARACTER SET utf8mb4
                                        COLLATE utf8mb4_nopad_bin NOT NULL,
                   MODIFY idem_key      VARCHAR(288) CHARACTER SET utf8mb4
+                                       COLLATE utf8mb4_nopad_bin NOT NULL"
+            .into(),
+    }
+}
+
+/// **THE ENVELOPE REFERENCES AND THE NAME COMPARE BYTE FOR BYTE** (ADR-1808,
+/// yaadgaar #1492; the same class as task-db's migration 12, project-db's
+/// migration 10 and iam-db's migration 24).
+///
+/// Migration 4 moved the ids and the claim keys. Migration 1 left the five
+/// `Meta` envelope references, `project_id`, `owner_user_id`, `team_id`,
+/// `created_by` and `updated_by`, on the server default
+/// `utf8mb4_uca1400_ai_ci`, which is PAD SPACE and folds case and accents, and
+/// `name` on `utf8mb4_bin`, which is PAD SPACE: `WHERE name = 'decision '`
+/// found the `decision` row. Each keeps its type, nullability and default.
+///
+/// **`name` MOVES though ADR-1808 allows it `utf8mb4_bin`.** The CHECK keeps a
+/// space out of the column but not out of a comparison, and `name` is the
+/// lookup key of `ResolveTags` and `ExpandTags`. It is an exact key, so it
+/// takes the same collation as every other key here. `REGEXP` stays
+/// case-sensitive under either binary collation, so the CHECK means what it
+/// meant.
+///
+/// **WHAT STAYS:** `tag_write.rpc`, one of this crate's RPC-name literals.
+/// `yadgar-store`'s claim unit reads it back and compares it in Rust, byte for
+/// byte; no SQL compares it. So `tag_write` is not copied.
+///
+/// **NO DUPLICATE CAN APPEAR.** Every value the old collations held apart, the
+/// new one holds apart too. Values they called equal were already one row in
+/// `uq_tag_name`, so it stays unique.
+///
+/// **NO ROW CAN FAIL IT.** `tag` has no foreign key, and `uq_tag_name` only
+/// gets stricter. MariaDB 11.8.9 makes the change without copying the table:
+/// the five envelope columns in place, `name` with an index rebuild
+/// (`NOCOPY`). Neither re-validates `ck_tag_name`; every stored name passed it
+/// when written, under a binary collation too. `MIGRATION_NOTES.md` carries
+/// informational queries, not a gate.
+///
+/// **SAFE TO RE-RUN, SO NO GUARD.** A MODIFY to the definition a column already
+/// has succeeds again, so a boot that stopped before the ledger recorded 5
+/// re-applies it cleanly.
+///
+/// **THE ARGOCD GATE HOLDS THIS RELEASE.** E4 (ADR-1099) admits no `ALTER
+/// TABLE ... MODIFY`, so the pin that carries this needs a hand pin with a
+/// NEEDS-HUMAN ack.
+fn exact_envelope_and_name() -> Migration {
+    Migration {
+        version: 5,
+        name: "exact_envelope_and_name".into(),
+        sql: "ALTER TABLE tag
+                  MODIFY project_id    VARCHAR(255) CHARACTER SET utf8mb4
+                                       COLLATE utf8mb4_nopad_bin NOT NULL,
+                  MODIFY owner_user_id VARCHAR(64)  CHARACTER SET utf8mb4
+                                       COLLATE utf8mb4_nopad_bin NOT NULL,
+                  MODIFY team_id       VARCHAR(64)  CHARACTER SET utf8mb4
+                                       COLLATE utf8mb4_nopad_bin NOT NULL DEFAULT '',
+                  MODIFY created_by    VARCHAR(64)  CHARACTER SET utf8mb4
+                                       COLLATE utf8mb4_nopad_bin NOT NULL,
+                  MODIFY updated_by    VARCHAR(64)  CHARACTER SET utf8mb4
+                                       COLLATE utf8mb4_nopad_bin NOT NULL,
+                  MODIFY name          VARCHAR(64)  CHARACTER SET utf8mb4
                                        COLLATE utf8mb4_nopad_bin NOT NULL"
             .into(),
     }
