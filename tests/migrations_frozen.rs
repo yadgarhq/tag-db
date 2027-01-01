@@ -14,7 +14,7 @@
 
 use yadgar_tag_db::schema;
 
-const FROZEN: [(u64, &str, &str); 4] = [
+const FROZEN: [(u64, &str, &str); 5] = [
     (
         1,
         "create_tag",
@@ -34,6 +34,11 @@ const FROZEN: [(u64, &str, &str); 4] = [
         4,
         "exact_tag_ids",
         "24bda8aede0dc126d0097c480d14f0bddec30ea931ca4d21568d6959af45cc62",
+    ),
+    (
+        5,
+        "exact_envelope_and_name",
+        "04ee4e0727d8ccf98e82c545791db2606037220dae9534e0c8f0b891b6d9eb8c",
     ),
 ];
 
